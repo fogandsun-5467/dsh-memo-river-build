@@ -1,0 +1,107 @@
+name: build-dsh-memo-river
+
+# 只在云端构建：lib（tsc）+ kernel（Rust/cargo），产物 tar.gz 供 NAS 解压使用。
+# NAS 侧不编译任何东西。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '上游提交 SHA 或分支'
+        required: false
+        default: '623a77efcb02d67b5bb7eb0a55e613ccdda97b7c'
+  push:
+    tags:
+      - 'build-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉取上游源码
+        id: src
+        run: |
+          set -euo pipefail
+          REF="${{ github.event.inputs.upstream_ref || '623a77efcb02d67b5bb7eb0a55e613ccdda97b7c' }}"
+          git init -q src
+          cd src
+          git remote add origin https://github.com/TheTouYu/dsh-memo-river.git
+          git fetch -q --depth 1 origin "$REF" || git fetch -q --depth 1 origin main
+          git checkout -q FETCH_HEAD
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --format='%H %cs %s'
+
+      - name: 在 bookworm 容器内构建（glibc 与目标 DSH 镜像一致）
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm -e DSH_VERSION=0.2.2-rc.5 \
+            -v "$PWD/src:/work" -v "$PWD/out:/out" -w /work \
+            node:24.19.0-bookworm bash -c '
+              set -euxo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends python3 make g++ cmake pkg-config curl ca-certificates
+              curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              . "$HOME/.cargo/env"
+              rustc -V
+              # 老 CPU（J3160 无 AVX）钉 x86-64 基线，避免编译期塞进 AVX 指令
+              export RUSTFLAGS="-C target-cpu=x86-64"
+              # 与目标容器同路径安装 DSH，保证 peer 符号链接在 NAS 上直接有效
+              export DSH_HOME=/home/dsh/.dsh
+              export DSH_NPM_PREFIX=/home/dsh/.dsh/npm-global
+              mkdir -p "$DSH_NPM_PREFIX"
+              npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --prefix "$DSH_NPM_PREFIX" --no-audit --no-fund
+              export PATH="$DSH_NPM_PREFIX/bin:$PATH"
+              dsh --version
+              npm install --no-save --no-audit --no-fund "@standard-schema/spec@^1"
+              node scripts/setup.mjs
+              node -e "const m=require(\"./kernel/index.js\");const i=new m.VexusIndex(4,8);console.log(\"kernel-exports\",Object.keys(m).join(\",\"));console.log(\"addBatch\",typeof i.addBatch)"
+              ls -l kernel/*.node
+              find node_modules -maxdepth 1 -type l -printf "%f -> %l\n" | sort
+              rm -rf node_modules/typescript node_modules/.bin node_modules/.package-lock.json node_modules/@types
+              mkdir -p /out/stage/dsh-memo-river/scripts /out/stage/dsh-memo-river/kernel
+              cp package.json .npmrc /out/stage/dsh-memo-river/
+              cp -a lib bundle node_modules /out/stage/dsh-memo-river/
+              cp kernel/index.js kernel/package.json kernel/*.node /out/stage/dsh-memo-river/kernel/
+              cp scripts/doctor.mjs /out/stage/dsh-memo-river/scripts/
+              tar -C /out/stage -czf /out/dsh-memo-river-linux-x64.tar.gz dsh-memo-river
+              cd /out
+              sha256sum dsh-memo-river-linux-x64.tar.gz > SHA256SUMS
+              du -sh /out/stage/dsh-memo-river
+              ls -lh /out
+            '
+
+      - name: 记录产物清单
+        run: |
+          set -euo pipefail
+          cat out/SHA256SUMS
+          tar tzf out/dsh-memo-river-linux-x64.tar.gz | head -n 40
+          tar tzf out/dsh-memo-river-linux-x64.tar.gz | wc -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-memo-river-linux-x64
+          path: |
+            out/dsh-memo-river-linux-x64.tar.gz
+            out/SHA256SUMS
+          retention-days: 30
+
+      - name: 发布 Release（tag 触发时）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/dsh-memo-river-linux-x64.tar.gz
+            out/SHA256SUMS
+          fail_on_unmatched_files: true
+          body: |
+            上游 commit: ${{ steps.src.outputs.sha }}
+            目标: node:24.19.0-bookworm (glibc 2.36) / linux-amd64 / RUSTFLAGS=-C target-cpu=x86-64
+            内容: lib + bundle + node_modules + kernel/memo-kernel.linux-x64-gnu.node
+            用法: tar 解压到 DSH 的 /workspace 挂载目录，再 plugin_manager install_bundle
