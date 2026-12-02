@@ -81,8 +81,9 @@ jobs:
         run: |
           set -euo pipefail
           cat out/SHA256SUMS
-          tar tzf out/dsh-memo-river-linux-x64.tar.gz | head -n 40
-          tar tzf out/dsh-memo-river-linux-x64.tar.gz | wc -l
+          tar tzf out/dsh-memo-river-linux-x64.tar.gz > "$RUNNER_TEMP/list.txt"
+          head -n 40 "$RUNNER_TEMP/list.txt"
+          wc -l < "$RUNNER_TEMP/list.txt"
 
       - uses: actions/upload-artifact@v4
         with:
