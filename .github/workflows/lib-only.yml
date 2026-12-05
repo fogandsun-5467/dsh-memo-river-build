@@ -1,0 +1,61 @@
+name: build-lib-only
+
+# 只编译 lib（tsc），不碰 Rust 内核与 node_modules 打包。
+# 用途：纯 TS 改动（工具/守护/注入/配置）的快速验证——全量 build.yml 要编 Rust，十几分钟。
+# 产物：artifact "dsh-memo-river-lib"，内容是完整的 lib/ 目录，覆盖到已装插件即可。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: '源码仓（owner/repo）'
+        required: true
+        default: 'fogandsun-5467/dsh-memo-river'
+      source_ref:
+        description: '分支 / tag / commit'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  tsc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 拉取源码
+        run: |
+          set -euo pipefail
+          git init -q src
+          cd src
+          git remote add origin "https://github.com/${{ inputs.source_repo }}.git"
+          git fetch -q --depth 1 origin "${{ inputs.source_ref }}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %cs %s'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: 安装编译期依赖（typescript + node 类型）
+        run: |
+          set -euo pipefail
+          cd src
+          npm install --no-save --no-audit --no-fund typescript@5.6.3 @types/node@22
+
+      - name: tsc（类型错误不阻断 emit，但会打印出来供判读）
+        run: |
+          set -uo pipefail
+          cd src
+          node node_modules/typescript/bin/tsc -p . ; echo "tsc exit=$?"
+          ls lib | head -20
+          test -f lib/reimport.js || { echo "lib/reimport.js 缺失"; exit 1; }
+          grep -c "ROLLBACK-REIMPORT" lib/daemon.js
+          grep -c "startup-orphan-scan" lib/index.js
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-memo-river-lib
+          path: src/lib
+          retention-days: 14
