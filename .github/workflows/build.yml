@@ -10,6 +10,10 @@ on:
         description: '上游提交 SHA 或分支'
         required: false
         default: '623a77efcb02d67b5bb7eb0a55e613ccdda97b7c'
+      source_repo:
+        description: '源码仓（owner/repo；默认为上游）'
+        required: false
+        default: 'TheTouYu/dsh-memo-river'
   push:
     tags:
       - 'build-*'
@@ -31,7 +35,7 @@ jobs:
           REF="${{ github.event.inputs.upstream_ref || '623a77efcb02d67b5bb7eb0a55e613ccdda97b7c' }}"
           git init -q src
           cd src
-          git remote add origin https://github.com/TheTouYu/dsh-memo-river.git
+          git remote add origin "https://github.com/${{ github.event.inputs.source_repo || 'TheTouYu/dsh-memo-river' }}.git"
           git fetch -q --depth 1 origin "$REF" || git fetch -q --depth 1 origin main
           git checkout -q FETCH_HEAD
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
