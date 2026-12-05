@@ -51,12 +51,11 @@ jobs:
           node node_modules/typescript/bin/tsc -p . || true
           echo "--- lib 文件数 ---"
           ls lib | wc -l
-          ls lib | head -8
-          test -f lib/reimport.js && echo "reimport.js OK" || { echo "reimport.js MISSING"; exit 1; }
-          grep -c "ROLLBACK-REIMPORT" lib/daemon.js || true
-          grep -c "startup-orphan-scan" lib/index.js || true
-          grep -c "reimportOrphans" lib/index.js lib/daemon.js || true
-          test -f lib/daemon.js && test -f lib/index.js || exit 1
+          test -f lib/index.js && test -f lib/store.js && test -f lib/workspace.js || { echo "核心产物缺失"; exit 1; }
+          grep -q "checkpointAllWorkspaces" lib/workspace.js || { echo "checkpointAllWorkspaces 缺失"; exit 1; }
+          grep -q "shutdown-checkpoint" lib/index.js || { echo "shutdown 钩子缺失"; exit 1; }
+          grep -q "wal_checkpoint" lib/store.js || { echo "checkpoint 方法缺失"; exit 1; }
+          echo "checkpoint 补丁三处齐备"
 
       - uses: actions/upload-artifact@v4
         with:
