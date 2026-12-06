@@ -220,6 +220,20 @@ where
         .map_err(NapiError::from_reason)
 }
 
+// ── S2 本地新增（唯一一处对上游 storage.rs 的增补，已在 write_api.rs 头注明）──
+// 上游没有这个自由函数：它的 JS 侧持有 NativeKnowledgeRuntime 实例，直接调实例方法 shutdown()。
+// 本仓的 NAPI 面是自由函数（无实例句柄），故按路径取出注册实例再关。
+pub(crate) fn shutdown_registered(path: impl AsRef<Path>) -> Result<(), String> {
+    let key = normalized_path(path);
+    let engine = storage_registry()
+        .lock()
+        .map_err(|_| "KNOWLEDGE_STORE_REGISTRY_POISONED".to_string())?
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| "KNOWLEDGE_STORE_NOT_REGISTERED".to_string())?;
+    engine.shutdown()
+}
+
 pub(crate) fn with_registered_write<F>(
     path: impl AsRef<Path>,
     operation: F,

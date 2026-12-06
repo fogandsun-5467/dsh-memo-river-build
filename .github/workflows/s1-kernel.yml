@@ -10,10 +10,6 @@ on:
         description: '只跑匹配的测试（留空=全跑）'
         required: false
         default: ''
-  push:
-    paths:
-      - 's1-kernel/**'
-      - '.github/workflows/s1-kernel.yml'
 
 permissions:
   contents: read

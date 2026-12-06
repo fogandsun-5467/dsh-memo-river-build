@@ -26,8 +26,14 @@ mod topology_scoring;
 mod schema;
 mod storage;
 
+// S2a：写类 NAPI（openAndInitStore / commitIngestionBatch / commitDeleteBatch /
+// setKvVector / getKvVector / databaseGeneration / shutdownStore）
+mod write_api;
+
 #[cfg(test)]
 mod s1_probes;
+#[cfg(test)]
+mod s2_probes;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;

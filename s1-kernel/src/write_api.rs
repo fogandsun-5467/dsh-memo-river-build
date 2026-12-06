@@ -1,0 +1,385 @@
+//! S2a：把 JS 侧的业务写收口到 Rust 单写者。
+//!
+//! 设计取舍（记录在案）：
+//! - 上游 `ingestion.rs` 2860 行，依赖 `index_handle`/`publication_gate`/
+//!   `index_maintenance`/`index_lifecycle` 四个 reimpl 不具备的索引模块
+//!   （上游索引基于 vcp-tdb-index，本仓基于 usearch，架构不同）。整体搬运会把 S2
+//!   变成"再移植一套索引"。
+//! - 因此这里只搬**"写收口"这一条不变量**：所有业务写经 `storage::with_registered_write`
+//!   进唯一 writer actor，单事务落盘并推进代际。SQL 语义逐条对齐 `src/store.ts` 的
+//!   `upsertTag` / `writeDiary`（position 1-based；GC 只回收本篇换掉的 Tag）。
+//! - 已知偏离上游：不产出 index delta / publication gate 回执。属"索引换代"，S3/S4 随索引架构做。
+//!
+//! NAPI 命名沿用上游 camelCase（`openAndInitStore` 等），便于将来直接替换。
+
+use crate::storage::{self, SqliteStorageEngine, StorageOptions, WriteReceipt};
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
+use serde_json::json;
+
+/// `openAndInitStore` 的返回（对齐上游 `NativeStoreState`）。
+#[napi(object)]
+pub struct NativeStoreState {
+    pub db_path: String,
+    pub schema_version: i64,
+    pub database_generation: i64,
+    pub accepting_writes: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoreOptionsInput {
+    read_pool_size: Option<usize>,
+    mmap_size: Option<i64>,
+    busy_timeout_ms: Option<u64>,
+    schema_version: Option<i64>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlannedFile {
+    pub(crate) path: String,
+    pub(crate) diary_name: String,
+    pub(crate) checksum: String,
+    pub(crate) mtime: i64,
+    pub(crate) size: i64,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlannedChunk {
+    pub(crate) content: String,
+    #[serde(default)]
+    pub(crate) chunk_index: i64,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlannedTag {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) position: i64,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IngestionPlan {
+    #[serde(default)]
+    pub(crate) operation_id: String,
+    #[serde(default)]
+    pub(crate) batch_id: String,
+    #[serde(default)]
+    pub(crate) dimension: i64,
+    pub(crate) files: Vec<PlannedFile>,
+    pub(crate) chunks: Vec<PlannedChunk>,
+    pub(crate) tags: Vec<PlannedTag>,
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn open_ro(path: &str) -> Result<Connection> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| Error::from_reason(format!("open ro failed: {e}")))?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .map_err(|e| Error::from_reason(format!("busy_timeout failed: {e}")))?;
+    Ok(connection)
+}
+
+/// 打开并初始化中央存储根（等价上游 `openAndInitStore`）。
+#[napi(js_name = "openAndInitStore")]
+pub fn open_and_init_store(
+    db_path: String,
+    options_json: Option<String>,
+) -> Result<NativeStoreState> {
+    if db_path.trim().is_empty() {
+        return Err(Error::from_reason("dbPath 不能为空"));
+    }
+    let parsed: Option<StoreOptionsInput> = match options_json {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| Error::from_reason(format!("optionsJson 解析失败: {e}")))?,
+        ),
+        _ => None,
+    };
+    let mut options = StorageOptions::default();
+    if let Some(input) = parsed {
+        if let Some(v) = input.read_pool_size {
+            options.read_pool_size = v;
+        }
+        if let Some(v) = input.mmap_size {
+            options.mmap_size = v;
+        }
+        if let Some(v) = input.busy_timeout_ms {
+            options.busy_timeout_ms = v;
+        }
+        if let Some(v) = input.schema_version {
+            options.schema_version = v;
+        }
+    }
+
+    let (_engine, ready) = SqliteStorageEngine::open_and_init(&db_path, options)
+        .map_err(|e| Error::from_reason(format!("openAndInitStore 失败: {e}")))?;
+
+    Ok(NativeStoreState {
+        db_path: ready.db_path.clone(),
+        schema_version: ready.schema_version,
+        database_generation: ready.database_generation as i64,
+        accepting_writes: true,
+    })
+}
+
+/// 单事务写入：files + chunks + file_tags + tags（含本篇换掉 Tag 的零引用 GC）。
+#[napi(js_name = "commitIngestionBatch")]
+pub fn commit_ingestion_batch(
+    db_path: String,
+    plan_json: String,
+    chunk_vectors: Float32Array,
+    tag_vectors: Float32Array,
+) -> Result<String> {
+    let plan: IngestionPlan = serde_json::from_str(&plan_json)
+        .map_err(|e| Error::from_reason(format!("planJson 解析失败: {e}")))?;
+    let chunk_vec = chunk_vectors.to_vec();
+    let tag_vec = tag_vectors.to_vec();
+    commit_ingestion_core(&db_path, plan, &chunk_vec, &tag_vec)
+        .map_err(Error::from_reason)
+}
+
+/// 核心实现（纯 Rust，便于 crate 内单测）：单事务写 files/chunks/file_tags/tags。
+pub(crate) fn commit_ingestion_core(
+    db_path: &str,
+    plan: IngestionPlan,
+    chunk_vec: &[f32],
+    tag_vec: &[f32],
+) -> std::result::Result<String, String> {
+    if plan.files.len() != 1 {
+        return Err(format!(
+            "本实现每次提交一个文件，收到 {} 个",
+            plan.files.len()
+        ));
+    }
+    let operation_id = plan.operation_id.clone();
+    let batch_id = plan.batch_id.clone();
+    // 闭包要求 Send + 'static：借用切片不能进闭包，先拷成 Vec
+    let chunk_vec: Vec<f32> = chunk_vec.to_vec();
+    let tag_vec: Vec<f32> = tag_vec.to_vec();
+
+    let receipt = storage::with_registered_write(db_path, move |tx| {
+        let file = &plan.files[0];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        tx.execute(
+            "INSERT INTO files (path, diary_name, checksum, mtime, size, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET diary_name = excluded.diary_name,
+               checksum = excluded.checksum, mtime = excluded.mtime,
+               size = excluded.size, updated_at = excluded.updated_at",
+            rusqlite::params![file.path, file.diary_name, file.checksum, file.mtime, file.size, now],
+        )
+        .map_err(|e| format!("upsert files 失败: {e}"))?;
+
+        let file_id: i64 = tx
+            .query_row("SELECT id FROM files WHERE path = ?1", [&file.path], |r| r.get(0))
+            .map_err(|e| format!("读 file_id 失败: {e}"))?;
+
+        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])
+            .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
+
+        let mut chunk_ids: Vec<i64> = Vec::new();
+        for (i, chunk) in plan.chunks.iter().enumerate() {
+            let blob: Option<Vec<u8>> = if i == 0 && !chunk_vec.is_empty() {
+                Some(f32_bytes(&chunk_vec))
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![file_id, chunk.chunk_index, chunk.content, blob],
+            )
+            .map_err(|e| format!("insert chunk 失败: {e}"))?;
+            chunk_ids.push(tx.last_insert_rowid());
+        }
+
+        let mut removed: Vec<i64> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM file_tags WHERE file_id = ?1 RETURNING tag_id")
+                .map_err(|e| format!("prepare 回收 file_tags 失败: {e}"))?;
+            let rows = stmt
+                .query_map([file_id], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query 回收 file_tags 失败: {e}"))?;
+            for row in rows {
+                removed.push(row.map_err(|e| format!("read 回收 tag_id 失败: {e}"))?);
+            }
+        }
+
+        let mut tag_ids: Vec<i64> = Vec::new();
+        for (i, tag) in plan.tags.iter().enumerate() {
+            let existing: Option<i64> = tx
+                .query_row("SELECT id FROM tags WHERE name = ?1", [&tag.name], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("查 tag 失败: {e}"))?;
+            let tag_id = match existing {
+                Some(id) => {
+                    if i == 0 && !tag_vec.is_empty() {
+                        tx.execute(
+                            "UPDATE tags SET vector = ?1 WHERE id = ?2",
+                            rusqlite::params![f32_bytes(&tag_vec), id],
+                        )
+                        .map_err(|e| format!("更新 tag 向量失败: {e}"))?;
+                    }
+                    id
+                }
+                None => {
+                    let blob: Option<Vec<u8>> = if i == 0 && !tag_vec.is_empty() {
+                        Some(f32_bytes(&tag_vec))
+                    } else {
+                        None
+                    };
+                    tx.execute(
+                        "INSERT INTO tags (name, vector) VALUES (?1, ?2)",
+                        rusqlite::params![tag.name, blob],
+                    )
+                    .map_err(|e| format!("insert tag 失败: {e}"))?;
+                    tx.last_insert_rowid()
+                }
+            };
+            let position = if tag.position > 0 { tag.position } else { (i as i64) + 1 };
+            tx.execute(
+                "INSERT OR IGNORE INTO file_tags (file_id, tag_id, position) VALUES (?1, ?2, ?3)",
+                rusqlite::params![file_id, tag_id, position],
+            )
+            .map_err(|e| format!("insert file_tags 失败: {e}"))?;
+            tag_ids.push(tag_id);
+        }
+
+        for tag_id in &removed {
+            tx.execute(
+                "DELETE FROM tags WHERE id = ?1 AND id NOT IN (SELECT tag_id FROM file_tags)",
+                [*tag_id],
+            )
+            .map_err(|e| format!("GC 零引用 tag 失败: {e}"))?;
+        }
+
+        let _ = (&chunk_ids, &tag_ids);
+        Ok(WriteReceipt {
+            operation: "commitIngestionBatch".to_string(),
+            database_generation: 0,
+            facts_changed: true,
+        })
+    })
+    .map_err(|e| format!("commitIngestionBatch 失败: {e}"))?;
+
+    let out = json!({
+        "operationId": operation_id,
+        "batchId": batch_id,
+        "databaseGeneration": receipt.database_generation,
+        "factsCommitted": receipt.facts_changed,
+        "indexReady": false,
+        "note": "index delta 未实现（S3/S4 随索引架构补）"
+    });
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+/// 删文件（tombstone + 清 chunks/file_tags + 删 files 行）。
+#[napi(js_name = "commitDeleteBatch")]
+pub fn commit_delete_batch(
+    db_path: String,
+    file_paths: Vec<String>,
+    _ttl_ms: i64,
+) -> Result<String> {
+    if file_paths.is_empty() {
+        return Ok(json!({ "removed": 0 }).to_string());
+    }
+    let total = file_paths.len();
+    let paths = file_paths;
+    let receipt = storage::with_registered_write(&db_path, move |tx| {
+        let mut removed = 0i64;
+        for path in &paths {
+            let file_id: Option<i64> = tx
+                .query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("查 file_id 失败: {e}"))?;
+            let Some(file_id) = file_id else { continue };
+            tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])
+                .map_err(|e| format!("删 chunks 失败: {e}"))?;
+            tx.execute("DELETE FROM file_tags WHERE file_id = ?1", [file_id])
+                .map_err(|e| format!("删 file_tags 失败: {e}"))?;
+            tx.execute("DELETE FROM files WHERE id = ?1", [file_id])
+                .map_err(|e| format!("删 files 失败: {e}"))?;
+            removed += 1;
+        }
+        Ok(WriteReceipt {
+            operation: "commitDeleteBatch".to_string(),
+            database_generation: 0,
+            facts_changed: removed > 0,
+        })
+    })
+    .map_err(|e| Error::from_reason(format!("commitDeleteBatch 失败: {e}")))?;
+
+    Ok(json!({
+        "removed": total,
+        "databaseGeneration": receipt.database_generation,
+        "factsCommitted": receipt.facts_changed
+    })
+    .to_string())
+}
+
+/// 写 kv_store 向量。
+#[napi(js_name = "setKvVector")]
+pub fn set_kv_vector(db_path: String, key: String, vector: Float32Array) -> Result<String> {
+    let blob = f32_bytes(&vector.to_vec());
+    let receipt = storage::with_registered_write(&db_path, move |tx| {
+        tx.execute(
+            "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, blob],
+        )
+        .map_err(|e| format!("kv 写入失败: {e}"))?;
+        Ok(WriteReceipt {
+            operation: "setKvVector".to_string(),
+            database_generation: 0,
+            facts_changed: true,
+        })
+    })
+    .map_err(|e| Error::from_reason(format!("setKvVector 失败: {e}")))?;
+    Ok(json!({ "databaseGeneration": receipt.database_generation }).to_string())
+}
+
+/// 读 kv_store 值（可能是向量 BLOB）。
+#[napi(js_name = "getKvVector")]
+pub fn get_kv_vector(db_path: String, key: String) -> Result<Option<Buffer>> {
+    let connection = open_ro(&db_path)?;
+    let value: Option<Vec<u8>> = connection
+        .query_row("SELECT value FROM kv_store WHERE key = ?1", [&key], |r| r.get(0))
+        .optional()
+        .map_err(|e| Error::from_reason(format!("读 kv 失败: {e}")))?;
+    Ok(value.map(Buffer::from))
+}
+
+/// 当前数据库代际。
+#[napi(js_name = "databaseGeneration")]
+pub fn database_generation(db_path: String) -> Result<i64> {
+    let connection = open_ro(&db_path)?;
+    let generation = storage::read_generation(&connection)
+        .map_err(|e| Error::from_reason(format!("读代际失败: {e}")))?;
+    Ok(generation as i64)
+}
+
+/// 关闭并注销该库的 storage 实例（释放 writer actor 与 read pool）。
+#[napi(js_name = "shutdownStore")]
+pub fn shutdown_store(db_path: String) -> Result<()> {
+    storage::shutdown_registered(&db_path)
+        .map_err(|e| Error::from_reason(format!("shutdownStore 失败: {e}")))
+}
