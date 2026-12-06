@@ -18,14 +18,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 装依赖（peer 类型 + typescript）
+      - name: 装依赖（独立目录安装后软链，绕开 npm 解析 peerDependencies 的内部错误）
         run: |
           set -euo pipefail
-          cd s2-pkg
-          npm install --no-save --no-audit --no-fund \
-            typescript@^5.9.0 @types/node@^24 \
-            @deepseek-ai/dsh-llm @deepseek-ai/dsh-tools cordis schemastery 2>&1 | tail -5
+          rm -rf /tmp/deps && mkdir -p /tmp/deps && cd /tmp/deps
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund --legacy-peer-deps \
+            typescript@5.9.0 @types/node@24 \
+            @deepseek-ai/dsh-llm @deepseek-ai/dsh-tools cordis schemastery 2>&1 | tail -8
           ls node_modules/@deepseek-ai | head
+          cd /workspace/s2-pkg 2>/dev/null || cd "$GITHUB_WORKSPACE/s2-pkg"
+          rm -rf node_modules
+          ln -s /tmp/deps/node_modules node_modules
+          ./node_modules/.bin/tsc --version
 
       - name: tsc 类型检查
         run: |
