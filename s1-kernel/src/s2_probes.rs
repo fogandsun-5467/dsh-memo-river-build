@@ -36,6 +36,11 @@ fn plan(path: &str, content: &str, tags: &[&str]) -> IngestionPlan {
             checksum: "abc".to_string(),
             mtime: 1,
             size: content.len() as i64,
+            expected_version: None,
+            chunk_start: 0,
+            chunk_count: 1,
+            tag_start: 0,
+            tag_count: tags.len(),
         }],
         chunks: vec![PlannedChunk {
             content: content.to_string(),

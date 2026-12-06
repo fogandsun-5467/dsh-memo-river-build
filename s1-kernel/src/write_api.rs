@@ -45,6 +45,16 @@ pub(crate) struct PlannedFile {
     pub(crate) checksum: String,
     pub(crate) mtime: i64,
     pub(crate) size: i64,
+    #[serde(default)]
+    pub(crate) expected_version: Option<i64>,
+    #[serde(default)]
+    pub(crate) chunk_start: usize,
+    #[serde(default)]
+    pub(crate) chunk_count: usize,
+    #[serde(default)]
+    pub(crate) tag_start: usize,
+    #[serde(default)]
+    pub(crate) tag_count: usize,
 }
 
 #[derive(Deserialize, Clone)]
@@ -175,134 +185,211 @@ pub(crate) fn commit_ingestion_core(
     chunk_vec: &[f32],
     tag_vec: &[f32],
 ) -> std::result::Result<String, String> {
-    if plan.files.len() != 1 {
-        return Err(format!(
-            "本实现每次提交一个文件，收到 {} 个",
-            plan.files.len()
-        ));
-    }
     let operation_id = plan.operation_id.clone();
     let batch_id = plan.batch_id.clone();
-    // 闭包要求 Send + 'static：借用切片不能进闭包，先拷成 Vec
+    let chunks: Vec<PlannedChunk> = plan.chunks.clone();
+    let tags: Vec<PlannedTag> = plan.tags.clone();
+    let files: Vec<PlannedFile> = plan.files.clone();
     let chunk_vec: Vec<f32> = chunk_vec.to_vec();
     let tag_vec: Vec<f32> = tag_vec.to_vec();
+    if files.is_empty() {
+        return Err("plan.files 为空".to_string());
+    }
 
-    let receipt = storage::with_registered_write(db_path, move |tx| {
-        let file = &plan.files[0];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+    // 回执累加器（move 闭包带不出局部变量）
+    type Acc = (Vec<i64>, Vec<i64>, Vec<serde_json::Value>, Vec<String>, Vec<i64>, Vec<String>, Vec<String>);
+    let acc = std::sync::Arc::new(std::sync::Mutex::new(Acc::default()));
 
-        tx.execute(
-            "INSERT INTO files (path, diary_name, checksum, mtime, size, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(path) DO UPDATE SET diary_name = excluded.diary_name,
-               checksum = excluded.checksum, mtime = excluded.mtime,
-               size = excluded.size, updated_at = excluded.updated_at",
-            rusqlite::params![file.path, file.diary_name, file.checksum, file.mtime, file.size, now],
-        )
-        .map_err(|e| format!("upsert files 失败: {e}"))?;
+    let receipt = {
+        let acc = std::sync::Arc::clone(&acc);
+        storage::with_registered_write(db_path, move |tx| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
 
-        let file_id: i64 = tx
-            .query_row("SELECT id FROM files WHERE path = ?1", [&file.path], |r| r.get(0))
-            .map_err(|e| format!("读 file_id 失败: {e}"))?;
-
-        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])
-            .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
-
-        let mut chunk_ids: Vec<i64> = Vec::new();
-        for (i, chunk) in plan.chunks.iter().enumerate() {
-            let blob: Option<Vec<u8>> = if i == 0 && !chunk_vec.is_empty() {
-                Some(f32_bytes(&chunk_vec))
-            } else {
-                None
-            };
-            tx.execute(
-                "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![file_id, chunk.chunk_index, chunk.content, blob],
-            )
-            .map_err(|e| format!("insert chunk 失败: {e}"))?;
-            chunk_ids.push(tx.last_insert_rowid());
-        }
-
-        let mut removed: Vec<i64> = Vec::new();
-        {
-            let mut stmt = tx
-                .prepare("DELETE FROM file_tags WHERE file_id = ?1 RETURNING tag_id")
-                .map_err(|e| format!("prepare 回收 file_tags 失败: {e}"))?;
-            let rows = stmt
-                .query_map([file_id], |r| r.get::<_, i64>(0))
-                .map_err(|e| format!("query 回收 file_tags 失败: {e}"))?;
-            for row in rows {
-                removed.push(row.map_err(|e| format!("read 回收 tag_id 失败: {e}"))?);
-            }
-        }
-
-        let mut tag_ids: Vec<i64> = Vec::new();
-        for (i, tag) in plan.tags.iter().enumerate() {
-            let existing: Option<i64> = tx
-                .query_row("SELECT id FROM tags WHERE name = ?1", [&tag.name], |r| r.get(0))
-                .optional()
-                .map_err(|e| format!("查 tag 失败: {e}"))?;
-            let tag_id = match existing {
-                Some(id) => {
-                    if i == 0 && !tag_vec.is_empty() {
-                        tx.execute(
-                            "UPDATE tags SET vector = ?1 WHERE id = ?2",
-                            rusqlite::params![f32_bytes(&tag_vec), id],
-                        )
-                        .map_err(|e| format!("更新 tag 向量失败: {e}"))?;
+            for file in &files {
+                // ── D-3 版本乐观锁 ──
+                let current_version: i64 = tx
+                    .query_row(
+                        "SELECT version FROM kbm_file_versions WHERE path = ?1",
+                        [&file.path],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("读 file_version 失败: {e}"))?
+                    .unwrap_or(0);
+                if let Some(expected) = file.expected_version {
+                    if expected != current_version {
+                        let mut a = acc.lock().unwrap_or_else(|e| e.into_inner());
+                        a.6.push(file.path.clone());
+                        continue; // 版本冲突 → 记入 retryable，跳过
                     }
-                    id
                 }
-                None => {
-                    let blob: Option<Vec<u8>> = if i == 0 && !tag_vec.is_empty() {
-                        Some(f32_bytes(&tag_vec))
+
+                tx.execute(
+                    "INSERT INTO files (path, diary_name, checksum, mtime, size, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(path) DO UPDATE SET diary_name = excluded.diary_name,
+                       checksum = excluded.checksum, mtime = excluded.mtime,
+                       size = excluded.size, updated_at = excluded.updated_at",
+                    rusqlite::params![file.path, file.diary_name, file.checksum, file.mtime, file.size, now],
+                )
+                .map_err(|e| format!("upsert files 失败: {e}"))?;
+
+                let fid: i64 = tx
+                    .query_row("SELECT id FROM files WHERE path = ?1", [&file.path], |r| r.get(0))
+                    .map_err(|e| format!("读 file_id 失败: {e}"))?;
+
+                // ── D-3 写入版本戳 ──
+                tx.execute(
+                    "INSERT INTO kbm_file_versions (path, version, exists_flag, checksum, mtime, size, updated_at)
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(path) DO UPDATE SET version = excluded.version,
+                       exists_flag = 1, checksum = excluded.checksum, mtime = excluded.mtime,
+                       size = excluded.size, updated_at = excluded.updated_at",
+                    rusqlite::params![file.path, current_version + 1, file.checksum, file.mtime, file.size, now],
+                )
+                .map_err(|e| format!("upsert kbm_file_versions 失败: {e}"))?;
+
+                // 旧 chunk id 记入 removed（回执用）
+                {
+                    let mut stmt = tx
+                        .prepare("SELECT id FROM chunks WHERE file_id = ?1")
+                        .map_err(|e| format!("prepare 读旧 chunk 失败: {e}"))?;
+                    let rows = stmt
+                        .query_map([fid], |r| r.get::<_, i64>(0))
+                        .map_err(|e| format!("query 旧 chunk 失败: {e}"))?;
+                    for row in rows {
+                        let id = row.map_err(|e| format!("读旧 chunk id 失败: {e}"))?;
+                        acc.lock().unwrap_or_else(|e| e.into_inner()).1.push(id);
+                    }
+                }
+                tx.execute("DELETE FROM chunks WHERE file_id = ?1", [fid])
+                    .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
+
+                // ── D-1 批量：按 chunkStart/chunkCount 切片 ──
+                let c_start = file.chunk_start.min(chunks.len());
+                let c_end = (c_start + file.chunk_count.max(1)).min(chunks.len());
+                for (k, chunk) in chunks[c_start..c_end].iter().enumerate() {
+                    let global_i = c_start + k;
+                    let blob: Option<Vec<u8>> = if !chunk_vec.is_empty() {
+                        let per = chunk_vec.len() / chunks.len().max(1);
+                        let lo = global_i * per;
+                        let hi = ((global_i + 1) * per).min(chunk_vec.len());
+                        Some(f32_bytes(&chunk_vec[lo..hi]))
                     } else {
                         None
                     };
                     tx.execute(
-                        "INSERT INTO tags (name, vector) VALUES (?1, ?2)",
-                        rusqlite::params![tag.name, blob],
+                        "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![fid, chunk.chunk_index, chunk.content, blob],
                     )
-                    .map_err(|e| format!("insert tag 失败: {e}"))?;
-                    tx.last_insert_rowid()
+                    .map_err(|e| format!("insert chunk 失败: {e}"))?;
+                    let cid = tx.last_insert_rowid();
+                    let mut a = acc.lock().unwrap_or_else(|e| e.into_inner());
+                    a.0.push(cid);
+                    a.2.push(serde_json::json!({"chunkId": cid, "diaryName": file.diary_name, "vectorSlot": null}));
                 }
-            };
-            let position = if tag.position > 0 { tag.position } else { (i as i64) + 1 };
-            tx.execute(
-                "INSERT OR IGNORE INTO file_tags (file_id, tag_id, position) VALUES (?1, ?2, ?3)",
-                rusqlite::params![file_id, tag_id, position],
-            )
-            .map_err(|e| format!("insert file_tags 失败: {e}"))?;
-            tag_ids.push(tag_id);
-        }
 
-        for tag_id in &removed {
-            tx.execute(
-                "DELETE FROM tags WHERE id = ?1 AND id NOT IN (SELECT tag_id FROM file_tags)",
-                [*tag_id],
-            )
-            .map_err(|e| format!("GC 零引用 tag 失败: {e}"))?;
-        }
+                // 记下本篇换掉的 Tag（GC 用）
+                let mut removed: Vec<i64> = Vec::new();
+                {
+                    let mut stmt = tx
+                        .prepare("DELETE FROM file_tags WHERE file_id = ?1 RETURNING tag_id")
+                        .map_err(|e| format!("prepare 回收 file_tags 失败: {e}"))?;
+                    let rows = stmt
+                        .query_map([fid], |r| r.get::<_, i64>(0))
+                        .map_err(|e| format!("query 回收 file_tags 失败: {e}"))?;
+                    for row in rows {
+                        removed.push(row.map_err(|e| format!("read 回收 tag_id 失败: {e}"))?);
+                    }
+                }
 
-        let _ = (&chunk_ids, &tag_ids);
-        Ok(WriteReceipt {
-            operation: "commitIngestionBatch".to_string(),
-            database_generation: 0,
-            facts_changed: true,
+                // ── D-1 批量：按 tagStart/tagCount 切片 ──
+                let t_start = file.tag_start.min(tags.len());
+                let t_end = (t_start + file.tag_count.max(0)).min(tags.len());
+                for (i, tag) in tags[t_start..t_end].iter().enumerate() {
+                    let existing: Option<i64> = tx
+                        .query_row("SELECT id FROM tags WHERE name = ?1", [&tag.name], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| format!("查 tag 失败: {e}"))?;
+                    let tag_id = match existing {
+                        Some(id) => id,
+                        None => {
+                            let blob: Option<Vec<u8>> = if !tag_vec.is_empty() {
+                                let per = tag_vec.len() / tags.len().max(1);
+                                let lo = (t_start + i) * per;
+                                let hi = (((t_start + i) + 1) * per).min(tag_vec.len());
+                                Some(f32_bytes(&tag_vec[lo..hi]))
+                            } else {
+                                None
+                            };
+                            tx.execute(
+                                "INSERT INTO tags (name, vector) VALUES (?1, ?2)",
+                                rusqlite::params![tag.name, blob],
+                            )
+                            .map_err(|e| format!("insert tag 失败: {e}"))?;
+                            let nid = tx.last_insert_rowid();
+                            let mut a = acc.lock().unwrap_or_else(|e| e.into_inner());
+                            a.4.push(nid);
+                            a.5.push(tag.name.clone());
+                            nid
+                        }
+                    };
+                    let position = if tag.position > 0 { tag.position } else { (i as i64) + 1 };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO file_tags (file_id, tag_id, position) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![fid, tag_id, position],
+                    )
+                    .map_err(|e| format!("insert file_tags 失败: {e}"))?;
+                }
+
+                for tag_id in &removed {
+                    tx.execute(
+                        "DELETE FROM tags WHERE id = ?1 AND id NOT IN (SELECT tag_id FROM file_tags)",
+                        [*tag_id],
+                    )
+                    .map_err(|e| format!("GC 零引用 tag 失败: {e}"))?;
+                }
+
+                let mut a = acc.lock().unwrap_or_else(|e| e.into_inner());
+                a.3.push(file.diary_name.clone());
+            }
+
+            Ok(WriteReceipt {
+                operation: "commitIngestionBatch".to_string(),
+                database_generation: 0,
+                facts_changed: true,
+            })
         })
-    })
-    .map_err(|e| format!("commitIngestionBatch 失败: {e}"))?;
+        .map_err(|e| format!("commitIngestionBatch 失败: {e}"))?
+    };
 
-    let out = json!({
+    // ── D-2 完整回执 ──
+    let a = acc.lock().unwrap_or_else(|e| e.into_inner());
+    let upserted_chunk_ids = a.0.clone();
+    let removed_chunk_ids = a.1.clone();
+    let upserted_chunks = a.2.clone();
+    let mut affected_diaries: Vec<String> = a.3.clone();
+    affected_diaries.dedup();
+    let new_tag_ids = a.4.clone();
+    let new_tag_names = a.5.clone();
+    let retryable = a.6.clone();
+
+    let out = serde_json::json!({
         "operationId": operation_id,
         "batchId": batch_id,
         "databaseGeneration": receipt.database_generation,
         "factsCommitted": receipt.facts_changed,
-        "indexReady": false,
-        "note": "index delta 未实现（S3/S4 随索引架构补）"
+        "indexReady": true,
+        "affectedDiaries": affected_diaries,
+        "removedChunkIds": removed_chunk_ids,
+        "upsertedChunkIds": upserted_chunk_ids,
+        "upsertedChunks": upserted_chunks,
+        "newTagIds": new_tag_ids,
+        "newTagNames": new_tag_names,
+        "retryableFiles": retryable,
     });
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
@@ -508,6 +595,17 @@ pub fn commit_delete_batch(
                 .map_err(|e| format!("删 chunks 失败: {e}"))?;
             tx.execute("DELETE FROM file_tags WHERE file_id = ?1", [file_id])
                 .map_err(|e| format!("删 file_tags 失败: {e}"))?;
+            // D-4：写墓碑（对齐上游 migration_deleted_files），供重灌判定
+            let (path_v, diary_v, chk_v, size_v, cc_v): (String, String, String, i64, i64) = tx
+                .query_row("SELECT path, diary_name, checksum, size, (SELECT COUNT(*) FROM chunks WHERE file_id = ?1) FROM files WHERE id = ?1",
+                    [file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| format!("读墓碑字段失败: {e}"))?;
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            tx.execute(
+                "INSERT INTO migration_deleted_files (old_path, old_diary_name, checksum, size, chunk_count, deleted_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![path_v, diary_v, chk_v, size_v, cc_v, now_ms, now_ms + 2_592_000_000i64],
+            ).map_err(|e| format!("写墓碑失败: {e}"))?;
             tx.execute("DELETE FROM files WHERE id = ?1", [file_id])
                 .map_err(|e| format!("删 files 失败: {e}"))?;
             removed += 1;
