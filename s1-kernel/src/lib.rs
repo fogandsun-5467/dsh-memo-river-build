@@ -24,6 +24,7 @@ mod topology_scoring;
 // crate::memo_geometry::workspace，两者均已就位。
 // 原样移植，不施加本地补丁——便于后续与上游做源码级对账。
 mod schema;
+mod schema_local;
 mod storage;
 
 // S2a：写类 NAPI（openAndInitStore / commitIngestionBatch / commitDeleteBatch /

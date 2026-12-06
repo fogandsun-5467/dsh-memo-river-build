@@ -129,6 +129,21 @@ pub fn open_and_init_store(
     let (_engine, ready) = SqliteStorageEngine::open_and_init(&db_path, options)
         .map_err(|e| Error::from_reason(format!("openAndInitStore 失败: {e}")))?;
 
+    // 补齐本仓私有表（上游 schema.rs 里没有；幂等，且同样走单写者事务）
+    let local_db_path = db_path.clone();
+    storage::with_registered_write(&local_db_path, |tx| {
+        for ddl in crate::schema_local::LOCAL_DDL {
+            tx.execute_batch(ddl)
+                .map_err(|e| format!("本地 DDL 失败: {e}"))?;
+        }
+        Ok(WriteReceipt {
+            operation: "local-ddl".to_string(),
+            database_generation: 0,
+            facts_changed: false, // 建表不算事实变更，不推进代际
+        })
+    })
+    .map_err(|e| Error::from_reason(format!("本地 DDL 提交失败: {e}")))?;
+
     Ok(NativeStoreState {
         db_path: ready.db_path.clone(),
         schema_version: ready.schema_version,
