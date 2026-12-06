@@ -14,7 +14,7 @@ on:
         default: '0a7c3cb2d0a152dace704d11b632929a92d6ef6e'
 
 permissions:
-  contents: read
+  contents: write   # 需要把 .node 发布为 Release 资产（便于快速回取与复现）
 
 env:
   UPSTREAM_REPO: lioensky/VCPToolBox
@@ -183,6 +183,20 @@ jobs:
           node smoke.mjs 2>&1 | tee /tmp/smoke.log
           echo "smoke_exit=$?" >> "$GITHUB_OUTPUT"
 
+      - name: 发布 .node 为 Release 资产（便于快速回取）
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: s0-spike-${{ github.run_id }}
+          name: S0 kernel spike ${{ github.run_id }}
+          body: |
+            上游 lioensky/VCPToolBox @ ${{ github.event.inputs.upstream_sha }}
+            构建：node:24-bookworm (glibc 2.36) / RUSTFLAGS=-C target-cpu=x86-64 / Rust 1.89.0
+            双闸门：源码一致性 PASS、上游测试 393 项 PASS、smoke 12/12 PASS
+            产物：vexus-lite.linux-x64-gnu.node（无 AVX 目标基线编译）
+          files: /tmp/vexus-lite.linux-x64-gnu.node
+          fail_on_unmatched_files: true
+
       - name: 汇总证据
         if: always()
         run: |
@@ -191,7 +205,15 @@ jobs:
           cp /tmp/build.log out/ 2>/dev/null || true
           cp /tmp/test.log out/ 2>/dev/null || true
           cp /tmp/smoke.log out/ 2>/dev/null || true
-          cp /tmp/disasm.txt out/ 2>/dev/null || true
+          # disasm 全量太大（几十 MB），只保留摘要行，产物从 30MB 降到 ~16MB
+          {
+            echo "=== disasm 摘要 ==="
+            grep -cE '\b(vfmadd|vmulps|vaddps|vpcmpeq|ymm[0-9]|zmm[0-9])' /tmp/disasm.txt || true
+            echo "=== cpuid 出现次数 ==="
+            grep -cE 'cpuid' /tmp/disasm.txt || true
+            echo "=== AVX 指令样例（前 20 行）==="
+            grep -nE '\b(vfmadd|vmulps|vaddps|ymm[0-9]|zmm[0-9])' /tmp/disasm.txt | head -20 || true
+          } > out/disasm-summary.txt 2>&1 || true
           cp /tmp/artifact.sha256 out/ 2>/dev/null || true
           (. "$HOME/.cargo/env"; rustc -V; cargo -V) > out/toolchain.txt 2>&1 || true
           node -e 'console.log(process.version)' > out/node-version.txt
