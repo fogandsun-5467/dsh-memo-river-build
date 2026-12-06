@@ -257,40 +257,47 @@ pub fn mark_superseded(
 /// 解除取代标记，返回删除行数。
 #[napi(js_name = "clearSupersession")]
 pub fn clear_supersession(db_path: String, old_file_id: i64) -> Result<i64> {
-    let mut changes = 0i64;
+    /* move 闭包带不出局部变量，用共享句柄回传（与 write_api 同法）——否则恒返 0，
+     * 工具侧会报「本来就没有取代标记」，把成功删除说成无事可做。 */
+    let changes = std::sync::Arc::new(std::sync::Mutex::new(0i64));
+    let changes_w = std::sync::Arc::clone(&changes);
     storage::with_registered_write(&db_path, move |tx| {
-        changes = tx
+        let n = tx
             .execute("DELETE FROM memo_supersessions WHERE old_file_id = ?1", [old_file_id])
             .map_err(|e| format!("clearSupersession 失败: {e}"))? as i64;
+        *changes_w.lock().unwrap_or_else(|e| e.into_inner()) = n;
         Ok(WriteReceipt {
             operation: "clearSupersession".into(),
             database_generation: 0,
-            facts_changed: changes > 0,
+            facts_changed: n > 0,
         })
     })
     .map_err(|e| Error::from_reason(format!("clearSupersession 失败: {e}")))?;
-    Ok(changes)
+    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// 清理源篇已不存在的悬挂行，返回清理条数。
 #[napi(js_name = "pruneSupersessions")]
 pub fn prune_supersessions(db_path: String) -> Result<i64> {
-    let mut changes = 0i64;
+    /* 同 clearSupersession：move 闭包回传必须走共享句柄，否则恒返 0。 */
+    let changes = std::sync::Arc::new(std::sync::Mutex::new(0i64));
+    let changes_w = std::sync::Arc::clone(&changes);
     storage::with_registered_write(&db_path, move |tx| {
-        changes = tx
+        let n = tx
             .execute(
                 "DELETE FROM memo_supersessions WHERE old_file_id NOT IN (SELECT id FROM files)",
                 [],
             )
             .map_err(|e| format!("pruneSupersessions 失败: {e}"))? as i64;
+        *changes_w.lock().unwrap_or_else(|e| e.into_inner()) = n;
         Ok(WriteReceipt {
             operation: "pruneSupersessions".into(),
             database_generation: 0,
-            facts_changed: changes > 0,
+            facts_changed: n > 0,
         })
     })
     .map_err(|e| Error::from_reason(format!("pruneSupersessions 失败: {e}")))?;
-    Ok(changes)
+    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// 强制 WAL checkpoint（对齐旧 store.ts#checkpoint 的用途）。
@@ -355,7 +362,8 @@ pub fn raw_exec(db_path: String, sql: String, params_json: Option<String>) -> Re
         }
         _ => Vec::new(),
     };
-    let mut changes = 0i64;
+    let changes = std::sync::Arc::new(std::sync::Mutex::new(0i64));
+    let changes_w = std::sync::Arc::clone(&changes);
     storage::with_registered_write(&db_path, move |tx| {
         let boxed: Vec<Box<dyn rusqlite::ToSql>> = params
             .iter()
@@ -376,7 +384,7 @@ pub fn raw_exec(db_path: String, sql: String, params_json: Option<String>) -> Re
             })
             .collect();
         let refs: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
-        changes = if refs.is_empty() {
+        let n = if refs.is_empty() {
             // 无参数：可能是多语句 DDL，用 execute_batch（execute 不支持多语句）
             tx.execute_batch(&sql).map_err(|e| format!("rawExec 失败: {e}"))?;
             0i64
@@ -384,12 +392,13 @@ pub fn raw_exec(db_path: String, sql: String, params_json: Option<String>) -> Re
             tx.execute(&sql, refs.as_slice())
                 .map_err(|e| format!("rawExec 失败: {e}"))? as i64
         };
+        *changes_w.lock().unwrap_or_else(|e| e.into_inner()) = n;
         Ok(WriteReceipt {
             operation: "rawExec".into(),
             database_generation: 0,
-            facts_changed: changes > 0,
+            facts_changed: n > 0,
         })
     })
     .map_err(|e| Error::from_reason(format!("rawExec 失败: {e}")))?;
-    Ok(changes)
+    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
 }
