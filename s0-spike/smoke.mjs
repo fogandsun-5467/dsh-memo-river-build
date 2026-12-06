@@ -159,12 +159,13 @@ const kvWrite = await checkAsync('setKvVector（KV 写入）', () => rt.setKvVec
 const kvRead = await checkAsync('getKvVector（KV 读回）', () => rt.getKvVector(dbPath, kvKey))
 if (kvRead !== undefined) rec(`  kvRead: ${String(JSON.stringify(kvRead)).slice(0, 300)}`)
 
-// ⑧ 读快照（读池）
-const manifest = await checkAsync('getNativeMemoManifest（读池）', () => rt.getNativeMemoManifest(dbPath))
+// ⑧ 读快照（读池）—— 签名要求 (dbPath, modelSig, configHash)
+const manifest = await checkAsync('getNativeMemoManifest（读池）', () =>
+  rt.getNativeMemoManifest(dbPath, plan.modelSig, 's0-config-hash'))
 if (manifest !== undefined) rec(`  manifest: ${String(typeof manifest === 'string' ? manifest : JSON.stringify(manifest)).slice(0, 300)}`)
 
 // ⑨ 关闭
-const shut = await checkAsync('shutdown()', () => rt.shutdown())
+const shut = check('shutdown()', () => rt.shutdown())
 
 // 汇总
 rec('')
