@@ -79,7 +79,7 @@ jobs:
           cd s2-pkg
           test -f lib/store.js || { echo '::error::lib 未产出'; exit 1; }
           mkdir -p /tmp/stage/dsh-memo-river
-          cp -a lib kernel bundle package.json /tmp/stage/dsh-memo-river/
+          cp -a lib kernel bundle scripts package.json /tmp/stage/dsh-memo-river/
           tar -C /tmp/stage -czf /tmp/s2-plugin.tar.gz dsh-memo-river
           ls -lh /tmp/s2-plugin.tar.gz
           tar tzf /tmp/s2-plugin.tar.gz | head -20
