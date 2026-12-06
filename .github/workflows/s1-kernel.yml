@@ -1,0 +1,108 @@
+name: s1-kernel
+
+# S1：编译并测试移植后的内核（上游 storage.rs + schema.rs + 本地 reimpl 模块）。
+# 判据：cargo test 全绿，特别是 s1_probes 的三条（schema 落地 / 代际 CAS 负对照 / quarantine 自愈）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_filter:
+        description: '只跑匹配的测试（留空=全跑）'
+        required: false
+        default: ''
+  push:
+    paths:
+      - 's1-kernel/**'
+      - '.github/workflows/s1-kernel.yml'
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: '-C target-cpu=x86-64'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container: node:24-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装系统依赖（usearch/rusqlite 构建需要）
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential cmake clang libclang-dev pkg-config ca-certificates curl
+          echo OK
+
+      - name: 安装 Rust 1.89.0（与上游一致）
+        run: |
+          set -euo pipefail
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.89.0
+          . "$HOME/.cargo/env"
+          rustc -V && cargo -V
+
+      - name: 显示移植文件清单
+        run: |
+          set -euo pipefail
+          ls -l s1-kernel/src/
+          echo '--- 关键文件行数 ---'
+          wc -l s1-kernel/src/storage.rs s1-kernel/src/schema.rs s1-kernel/src/s1_probes.rs s1-kernel/src/memo_workspace_stub.rs
+
+      - name: 编译（release）
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd s1-kernel
+          cargo build --release 2>&1 | tee /tmp/build.log
+          ls -lh target/release/*.so
+
+      - name: 测试（全量）
+        id: tests
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd s1-kernel
+          FILTER="${{ github.event.inputs.test_filter }}"
+          set +e
+          if [ -n "$FILTER" ]; then
+            cargo test --release -- "$FILTER" 2>&1 | tee /tmp/test.log
+          else
+            cargo test --release 2>&1 | tee /tmp/test.log
+          fi
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "test_exit=$RC" >> "$GITHUB_OUTPUT"
+          echo '=== test result 汇总 ==='
+          grep -E '^test result:' /tmp/test.log || echo '(未捕获)'
+          echo '=== 失败用例 ==='
+          grep -E '^test .* FAILED|^failures:' /tmp/test.log | head -30 || true
+          echo '=== S1 探针结果 ==='
+          grep -E 'probe_(store_opens|generation_cas|quarantine)' /tmp/test.log | head -20 || true
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::cargo test 失败（exit $RC）"
+            exit 1
+          fi
+          echo 'S1_TESTS_PASS'
+
+      - name: 收集日志
+        if: always()
+        run: |
+          mkdir -p out
+          cp /tmp/build.log out/ 2>/dev/null || true
+          cp /tmp/test.log out/ 2>/dev/null || true
+          (. "$HOME/.cargo/env"; rustc -V; cargo -V) > out/toolchain.txt 2>&1 || true
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s1-kernel-logs
+          path: out/
+          retention-days: 30
