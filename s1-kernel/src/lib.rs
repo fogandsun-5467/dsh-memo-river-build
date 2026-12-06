@@ -30,6 +30,8 @@ mod storage;
 // S2a：写类 NAPI（openAndInitStore / commitIngestionBatch / commitDeleteBatch /
 // setKvVector / getKvVector / databaseGeneration / shutdownStore）
 mod write_api;
+// S2b：读 API + 取代关系写 + 受控 raw 通道（让 store.ts 摆脱 node:sqlite）
+mod read_api;
 
 #[cfg(test)]
 mod s1_probes;
