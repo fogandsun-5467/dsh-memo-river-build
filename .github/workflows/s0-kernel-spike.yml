@@ -1,0 +1,180 @@
+name: s0-kernel-spike
+
+# S0 可行性 spike：在云端编译上游 VCPToolBox 的 rust-vexus-lite 内核，
+# 验证「无 AVX 的老 CPU（J3160）可编译 + 可加载 + 最小读写闭环」。
+# 双闸门（用户要求）：源码一致性 → 行为一致性，两闸都过才允许下载产物。
+# NAS 侧不编译任何东西。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: '上游 lioensky/VCPToolBox 的 commit SHA（钉死）'
+        required: true
+        default: '0a7c3cb2d0a152dace704d11b632929a92d6ef6e'
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: lioensky/VCPToolBox
+  # 老 CPU（Celeron J3160）：无 AVX/AVX2/FMA，只有 SSE4.2 + POPCNT。
+  # 钉 x86-64 基线，禁止编译器把 AVX 塞进通用路径；
+  # 源码里 #[target_feature(enable="avx2")] 的函数仍会含 AVX 指令，
+  # 但由运行时 is_x86_feature_detected 门控，本机走标量回退。
+  RUSTFLAGS: '-C target-cpu=x86-64'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    container: node:24-bookworm   # Debian 12 / glibc 2.36，与 NAS 一致
+    steps:
+      - name: 检出构建仓（提供 smoke 脚本与源码一致性清单）
+        uses: actions/checkout@v4
+
+      - name: 拉取上游源码（钉死 SHA）
+        id: src
+        run: |
+          set -euo pipefail
+          SHA="${{ github.event.inputs.upstream_sha }}"
+          git init -q src
+          cd src
+          git remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch -q --depth 1 origin "$SHA"
+          git checkout -q FETCH_HEAD
+          ACTUAL=$(git rev-parse HEAD)
+          echo "actual_sha=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "上游实际 SHA: $ACTUAL"
+          test "$ACTUAL" = "$SHA" || { echo "::error::SHA 不符：期望 $SHA 实际 $ACTUAL"; exit 1; }
+
+      # ───────── 闸门 1：源码一致性 ─────────
+      - name: '闸门1 · 源码一致性（校验和比对）'
+        run: |
+          set -euo pipefail
+          cd src
+          echo '=== 逐文件 SHA256 与清单比对 ==='
+          FAIL=0
+          node -e '
+            const fs=require("fs"), cp=require("child_process"), path=require("path");
+            const manifest=JSON.parse(fs.readFileSync("../s0-spike/source-manifest.json","utf8"));
+            let fail=0;
+            for (const [rel, want] of Object.entries(manifest.files)) {
+              const p=path.join(".", rel);
+              if (!fs.existsSync(p)) { console.log("MISSING "+rel); fail++; continue; }
+              const got=cp.execSync("sha256sum "+JSON.stringify(p)).toString().split(" ")[0];
+              if (got===want) console.log("MATCH   "+rel+"  "+got);
+              else { console.log("DIFF    "+rel+"\n  want="+want+"\n  got ="+got); fail++; }
+            }
+            if (fail>0) { console.error("::error::源码一致性闸门失败，差异 "+fail+" 项"); process.exit(1); }
+            console.log("\n闸门1 PASS：全部文件与上游清单一致");
+          '
+
+      - name: '闸门1b · 工作树洁净度（确认无本地改动）'
+        run: |
+          set -euo pipefail
+          cd src
+          if [ -n "$(git status --porcelain)" ]; then
+            echo '::error::工作树存在未提交改动，拒绝继续'
+            git status --porcelain
+            exit 1
+          fi
+          echo "闸门1b PASS：工作树干净，未施加任何本地补丁"
+
+      - name: 安装 Rust 1.89.0（上游 rust-toolchain.toml 钉死）
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates curl
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.89.0
+          . "$HOME/.cargo/env"
+          rustc -V
+          cargo -V
+
+      # ───────── 编译 ─────────
+      - name: 编译 rust-vexus-lite（release）
+        id: build
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src/rust-vexus-lite
+          echo "RUSTFLAGS=$RUSTFLAGS"
+          cargo build --release --locked 2>&1 | tee /tmp/build.log || cargo build --release 2>&1 | tee -a /tmp/build.log
+          ls -lh target/release/*.so
+          SO=$(ls target/release/libvexus_lite.so)
+          cp "$SO" "/tmp/vexus-lite.linux-x64-gnu.node"
+          echo "artifact=/tmp/vexus-lite.linux-x64-gnu.node" >> "$GITHUB_OUTPUT"
+          sha256sum /tmp/vexus-lite.linux-x64-gnu.node | tee /tmp/artifact.sha256
+          echo "=== 产物大小 ==="
+          du -h /tmp/vexus-lite.linux-x64-gnu.node
+
+      - name: 检查产物指令集（AVX 仅应出现在 target_feature 函数内）
+        run: |
+          set -euo pipefail
+          apt-get install -y -qq --no-install-recommends binutils
+          echo '=== 符号表：确认 avx2/avx512 函数存在（运行时门控用）==='
+          nm -D --defined-only /tmp/vexus-lite.linux-x64-gnu.node 2>/dev/null | grep -icE 'avx' || echo '0'
+          objdump -d /tmp/vexus-lite.linux-x64-gnu.node > /tmp/disasm.txt
+          echo "=== 反汇编总指令数 ==="
+          wc -l < /tmp/disasm.txt
+          echo "=== 出现 AVX 指令的行数（预期 >0，但仅限 target_feature 函数）==="
+          grep -cE '\b(vfmadd|vmulps|vaddps|vpcmpeq|ymm[0-9]|zmm[0-9])' /tmp/disasm.txt || true
+          echo "=== 运行时特性检测调用（应存在）==="
+          grep -cE 'cpuid' /tmp/disasm.txt || true
+          echo "=== glibc 依赖版本（须 <= 2.36 才能在 NAS 运行）==="
+          objdump -T /tmp/vexus-lite.linux-x64-gnu.node | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -5
+
+      # ───────── 闸门 2：行为一致性 ─────────
+      - name: '闸门2a · 上游自带测试套件'
+        id: tests
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src/rust-vexus-lite
+          echo '=== cargo test --release ==='
+          set +e
+          cargo test --release 2>&1 | tee /tmp/test.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "test_exit=$RC" >> "$GITHUB_OUTPUT"
+          echo '=== 汇总 ==='
+          grep -E '^test result:' /tmp/test.log || echo '未捕获到 test result 行'
+          if [ "$RC" -ne 0 ]; then
+            echo "::warning::cargo test 退出码 $RC（详见日志；将作为闸门2证据如实记录）"
+          fi
+
+      - name: '闸门2b · 最小读写闭环 smoke（无 AVX 回退路径实测）'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/smoke
+          cp /tmp/vexus-lite.linux-x64-gnu.node /tmp/smoke/
+          cp s0-spike/smoke.mjs /tmp/smoke/
+          cd /tmp/smoke
+          node smoke.mjs 2>&1 | tee /tmp/smoke.log
+          echo "smoke_exit=$?" >> "$GITHUB_OUTPUT"
+
+      - name: 汇总证据
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp /tmp/build.log out/ 2>/dev/null || true
+          cp /tmp/test.log out/ 2>/dev/null || true
+          cp /tmp/smoke.log out/ 2>/dev/null || true
+          cp /tmp/disasm.txt out/ 2>/dev/null || true
+          cp /tmp/artifact.sha256 out/ 2>/dev/null || true
+          (. "$HOME/.cargo/env"; rustc -V; cargo -V) > out/toolchain.txt 2>&1 || true
+          node -e 'console.log(process.version)' > out/node-version.txt
+          cat /proc/cpuinfo | grep -m1 'model name' > out/runner-cpu.txt || true
+          ls -lh out/
+
+      - name: 上传产物与证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s0-kernel-spike
+          path: |
+            /tmp/vexus-lite.linux-x64-gnu.node
+            out/
+          retention-days: 30

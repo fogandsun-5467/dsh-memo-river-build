@@ -1,0 +1,14 @@
+{
+  "upstream": "lioensky/VCPToolBox",
+  "commit": "0a7c3cb2d0a152dace704d11b632929a92d6ef6e",
+  "capturedAt": "2026-12-06T12:22:00+08:00",
+  "note": "S0 源码一致性闸门清单。校验和取自 GitHub main（2026-12-06 实测与本地快照逐一吻合）。",
+  "files": {
+    "rust-vexus-lite/Cargo.toml": "adabb9db5ea0eb954b9bd8370c06ff3e2a7d59a42ba4c662f14cf97e09300f81",
+    "rust-vexus-lite/src/storage.rs": "9ce259a88974d4590e6d2be5f6bc6644f38faf9d72d44afb4516853abac0bf84",
+    "rust-vexus-lite/src/lib.rs": "6c69cab2adfbeddca2bd41863337328c361574328beaf7f9175610c569be945d",
+    "rust-vexus-lite/src/schema.rs": "8da4aedea4c6eaa2ffb2be2cc1b82a4ec62f6939e5b93964f913187c892c6531",
+    "rust-vexus-lite/src/memo_pipeline.rs": "e223f22ce145090932ace1d3c6d3ae37e3d146d8c2ac683ba80e87f49a9ee78d",
+    "rust-vexus-lite/crates/vcp-tdb-index/src/index/sm_counts.rs": "7e67131106122e02e12f7d32ae628bce381d3837b6a9e1e977e7077a1e6a3c27"
+  }
+}
