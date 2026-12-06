@@ -463,16 +463,35 @@ pub(crate) fn commit_diary_core(
             .map_err(|e| format!("读 file_id 失败: {e}"))?;
         *ids_w.lock().unwrap_or_else(|e| e.into_inner()) = (fid, 0);
 
-        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [fid])
-            .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
-
+        // F1（P1-1）：**原地 upsert**，保住 chunk 主键。
+        // D 号 = chunk.id；若沿用「删了重插」，改写一次就换号，
+        // 所有按 D 号引用的东西（supersede / 注入标注 / 用户对话）全部断链。
+        // chunks 表没有 (file_id, chunk_index) 唯一约束，故用「先 UPDATE，未命中再 INSERT」。
         let blob: Option<Vec<u8>> = if chunk_vec.is_empty() { None } else { Some(f32_bytes(&chunk_vec)) };
-        tx.execute(
-            "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, 0, ?2, ?3)",
-            rusqlite::params![fid, content, blob],
-        )
-        .map_err(|e| format!("insert chunk 失败: {e}"))?;
-        let cid = tx.last_insert_rowid();
+        let updated = tx
+            .execute(
+                "UPDATE chunks SET content = ?2, vector = ?3 WHERE file_id = ?1 AND chunk_index = 0",
+                rusqlite::params![fid, content, blob],
+            )
+            .map_err(|e| format!("update chunk 失败: {e}"))?;
+        let cid = if updated > 0 {
+            tx.query_row(
+                "SELECT id FROM chunks WHERE file_id = ?1 AND chunk_index = 0 ORDER BY id LIMIT 1",
+                [fid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("读回 chunk id 失败: {e}"))?
+        } else {
+            // 首次写入，或历史多 chunk 文件：清掉 index<>0 的残留后插入
+            tx.execute("DELETE FROM chunks WHERE file_id = ?1 AND chunk_index <> 0", [fid])
+                .map_err(|e| format!("清多余 chunks 失败: {e}"))?;
+            tx.execute(
+                "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, 0, ?2, ?3)",
+                rusqlite::params![fid, content, blob],
+            )
+            .map_err(|e| format!("insert chunk 失败: {e}"))?;
+            tx.last_insert_rowid()
+        };
         *ids_w.lock().unwrap_or_else(|e| e.into_inner()) = (fid, cid);
 
         let mut removed: Vec<i64> = Vec::new();
