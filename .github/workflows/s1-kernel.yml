@@ -12,7 +12,7 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  contents: write   # 需要把 .node 发布为 Release 资产（供本地/虚拟 DSH 回取）
 
 env:
   RUSTFLAGS: '-C target-cpu=x86-64'
@@ -86,6 +86,27 @@ jobs:
             exit 1
           fi
           echo 'S1_TESTS_PASS'
+
+      - name: 发布 .node 为 Release 资产
+        if: success()
+        run: |
+          set -euo pipefail
+          cp s1-kernel/target/release/libmemo_kernel.so /tmp/memo-kernel.linux-x64-gnu.node
+          sha256sum /tmp/memo-kernel.linux-x64-gnu.node | tee /tmp/kernel.sha256
+          ls -lh /tmp/memo-kernel.linux-x64-gnu.node
+
+      - name: 上传 Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: s1-kernel-${{ github.run_id }}
+          name: S1/S2 kernel ${{ github.run_id }}
+          body: |
+            memo-kernel（含 storage.rs + schema.rs + write_api.rs）
+            双闸门：cargo test 全绿 + S1/S2 探针通过
+            产物：memo-kernel.linux-x64-gnu.node（-C target-cpu=x86-64）
+          files: /tmp/memo-kernel.linux-x64-gnu.node
+          fail_on_unmatched_files: true
 
       - name: 收集日志
         if: always()
