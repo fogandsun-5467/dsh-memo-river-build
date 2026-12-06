@@ -293,6 +293,23 @@ pub fn prune_supersessions(db_path: String) -> Result<i64> {
     Ok(changes)
 }
 
+/// 强制 WAL checkpoint（对齐旧 store.ts#checkpoint 的用途）。
+/// 注意：`PRAGMA wal_checkpoint` **不能在事务内执行**，所以这里不经 with_registered_write，
+/// 而是另开一条同版本 rusqlite 连接（同进程同构建，锁表共享，安全）。
+#[napi(js_name = "checkpointStore")]
+pub fn checkpoint_store(db_path: String) -> Result<String> {
+    let c = Connection::open(&db_path)
+        .map_err(|e| Error::from_reason(format!("open for checkpoint failed: {e}")))?;
+    c.busy_timeout(std::time::Duration::from_secs(30))
+        .map_err(|e| Error::from_reason(format!("busy_timeout failed: {e}")))?;
+    let (busy, log, ckpt): (i64, i64, i64) = c
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| Error::from_reason(format!("wal_checkpoint failed: {e}")))?;
+    Ok(format!("busy={busy} log={log} checkpointed={ckpt}"))
+}
+
 /// 受控 raw 读通道（给少数遗留调用点：sqlite_master 探查、体检 SQL）。
 /// 只读连接，**不允许写**——写必须走具体 API 或 rawExec。
 #[napi(js_name = "rawQueryJson")]
