@@ -14,8 +14,8 @@
  */
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { dshHome } from './runtime.js'
 import { Config as ConfigSchema } from './config.js'
 import type { Config } from './config.js'
 import { embedHealth } from './embed-health.js'
@@ -107,7 +107,9 @@ function configSection(config: Config, target: 'inject' | 'write' | undefined): 
 }
 
 /** 预设级覆盖文件（测试可换路径）。 */
-let tuningFile = join(homedir(), '.dsh/.agent-presets/memo-river/tuning.json')
+/* 必须走 dshHome()（DSH_HOME 优先）：直接用 homedir() 会在 DSH_HOME≠~/.dsh 的部署里
+ * 把预设写到另一个 DSH 家目录（实测虚拟实例把 tuning 写进了生产 .dsh）。 */
+let tuningFile = join(dshHome(), '.agent-presets/memo-river/tuning.json')
 export function setTuningFileForTest(path: string): void {
   tuningFile = path
 }
