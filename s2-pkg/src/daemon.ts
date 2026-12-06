@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import type { Config } from './config.js'
 import { candidateReportPath, writeCandidateReport } from './consolidation.js'
 import { precheckDrafts, SECTION_RECALLED, SECTION_SUGGESTED, type PrecheckSummary } from './drafts.js'
+import { makeDForm } from './dnum.js'
 import { formatHealth, healthReport } from './health.js'
 import { excerpt } from './render.js'
 import type { PendingDraft } from './session.js'
@@ -150,12 +151,14 @@ export class WorkspaceDaemon {
 
       /* ③ 四项体检 → health.log（含候选计数行） */
       const report = healthReport(workspace.store, workspace.paths.bucket)
+      /* 台账按 file id 记，展示口径必须是 chunk id（D 号唯一口径）。 */
+      const dNumTop = makeDForm(workspace.store.chunkOwners())
       const line = `[${new Date(at).toISOString()}] round=${this.round} components=${report.components} ` +
         `hub=${report.hub ? `${report.hub.name}:${report.hub.count}/${report.counts.files}` : 'n/a'} ` +
         `omegaMean=${report.omega.mean === null ? 'n/a' : report.omega.mean.toFixed(3)} omegaN=${report.omega.samples} ` +
         `uncovered=${report.uncovered.neverRecalled}/${report.uncovered.files} ` +
         `used=${report.usage ? `${report.usage.everUsed}/${report.usage.files}` : 'n/a'} ` +
-        `topUsed=${report.usage?.top[0] ? `D${report.usage.top[0].fileId}×${report.usage.top[0].total}` : 'n/a'} ` +
+        `topUsed=${report.usage?.top[0] ? `D${dNumTop(report.usage.top[0].fileId)}×${report.usage.top[0].total}` : 'n/a'} ` +
         `mergeCandidates=${consOut === null ? 'off' : consOut.status === 'empty' ? '无从判定（空库）' : consOut.candidates.length === 0 ? '无候选' : `${consOut.candidates.length}/${consOut.checked}`} ` +
         `warnings=${report.warnings.length}${report.warnings.length ? ` :: ${report.warnings.join(' | ')}` : ''}`
       try {

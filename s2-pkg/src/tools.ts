@@ -33,6 +33,7 @@ import { OBSERVATION_CAP, readObservations, recordObservation, summarizeArgs } f
 import { formatVitals, vitalForConsolidation, vitalForCritic, vitalForTool } from './vitals.js'
 import { excerpt } from './render.js'
 import { patrolBucket } from './patrol.js'
+import { makeDForm } from './dnum.js'
 import { setTuning, tuningSnapshot, tuningDefaults, tuningValues } from './tuning.js'
 import { tieBreakerParamsFrom } from './tiebreaker.js'
 import { listSessions, noteRecentWrite, peekSession } from './session.js'
@@ -853,12 +854,13 @@ async function writeDiaryCoreLocked(
    * 炸成 store-busy（实测：首写工作区，fire-and-forget 的同步前缀先跑）。
    * 快照语义不变：healthReport 读 files/file_tags，重建只写 rivermemo_artifacts，互不相干。 */
   const post = healthReport(workspace.store, bucket)
+  const dNumWrite = makeDForm(workspace.store.chunkOwners())
   const inRiver = workspace.store
     .files()
     .filter((f) => f.id !== written.fileId)
     .map((f) => ({ id: f.id, tags: new Set(workspace.store.fileTags(f.id).map((t) => t.name)) }))
     .filter((f) => tags.some((t) => f.tags.has(t)))
-    .map((f) => `D${f.id}`)
+    .map((f) => `D${dNumWrite(f.id)}`)
 
   /* 异步重建资产（fire-and-forget，不阻塞本次返回）：走 workspace.background
    * 脱离本函数的 ALS 闸上下文——否则其内部 engine 自闸经 ALS 直通，闸释放后
@@ -1251,6 +1253,7 @@ export function installTools(
             .join('\n')
           const tagNames = workspace.store.fileTags(hit.fileId).map((t) => t.name)
           const sup = workspace.store.supersessions()
+          const dNumRead = makeDForm(workspace.store.chunkOwners())
           const supersededBy = sup.get(hit.fileId)
           const supersedes = [...sup.values()].filter((s) => s.newFileId === hit!.fileId)
 
@@ -1261,12 +1264,12 @@ export function installTools(
           const rel: string[] = []
           if (supersededBy) {
             rel.push(
-              `· ⚠️ 本篇已被 D${supersededBy.newFileId ?? '(废止)'} 取代` +
+              `· ⚠️ 本篇已被 D${supersededBy.newFileId === null ? '(废止)' : dNumRead(supersededBy.newFileId)} 取代` +
                 (supersededBy.reason ? `（${supersededBy.reason}）` : '') +
                 '——不再作为当前事实',
             )
           }
-          if (supersedes.length > 0) rel.push(`· 本篇取代了 ${supersedes.map((s) => `D${s.oldFileId}`).join('、')}`)
+          if (supersedes.length > 0) rel.push(`· 本篇取代了 ${supersedes.map((s) => `D${dNumRead(s.oldFileId)}`).join('、')}`)
           /* 按号回读是**最强的刻意使用信号**（UPGRADE-PLAN-v2 D1-2）：读的是哪条就是哪条，
            * 唯一能唯一归因到单条的动作。之前这张工具体内没有任何记账，信号白躺在那里。
            * 记账失败不阻断读取（观测不能伤害主流程）。 */
@@ -1608,16 +1611,18 @@ export function installTools(
           const m = /^#\s+(.+)$/m.exec(c.content)
           if (m && !chunkTitle.has(c.file_id)) chunkTitle.set(c.file_id, m[1]!)
         }
+        const chunkIdByFile = new Map<number, number>()
+        for (const c of chunksSnapshot) if (!chunkIdByFile.has(c.file_id)) chunkIdByFile.set(c.file_id, c.id)
+        const dNum = (fid: number) => chunkIdByFile.get(fid) ?? fid
         let target: (typeof bucketFiles)[number] | null = null
         if (hasId) {
-          target = bucketFiles.find((f) => f.id === args.id) ?? null
-          if (!target) {
-            // memo_recall 输出的 D 编号是 **chunk id**（改写会换 chunk），memo_stats/台账是 file id：
-            // 按_chunk→file 兜底解析，两个口径都能定位。
-            const ch = chunksSnapshot.find((c) => c.id === args.id)
-            if (ch) target = bucketFiles.find((f) => f.id === ch.file_id) ?? null
-          }
-          if (!target) return `❌ memo_update：桶 ${bucket} 里没有 D${args.id}（已按 file id 和 chunk id 两种口径解析；用 memo_stats 查看清单）。`
+          /* D 编号唯一口径 = chunk id（memo_recall 输出的即此）。这里 **chunk 优先**：
+           * files 自增号会被失败的插入/删重插抽掉，与 chunks.id 错位；若仍按 fileId 优先，
+           * 当 file id N 与 chunk id N 分属两篇时会静默改到另一篇（毁数据的静默错写）。 */
+          const ch = chunksSnapshot.find((c) => c.id === args.id)
+          if (ch) target = bucketFiles.find((f) => f.id === ch.file_id) ?? null
+          if (!target) target = bucketFiles.find((f) => f.id === args.id) ?? null
+          if (!target) return `❌ memo_update：桶 ${bucket} 里没有 D${args.id}（已按 chunk id 与 file id 两种口径解析；用 memo_stats 查看清单）。`
         } else {
           const hits = bucketFiles.filter(
             (f) => (chunkTitle.get(f.id) ?? '').includes(titleQuery) || f.path.includes(titleQuery),
@@ -1626,7 +1631,7 @@ export function installTools(
             return `❌ memo_update：桶 ${bucket} 里没有标题/路径含「${titleQuery}」的日记（用 memo_stats 看清单）。`
           }
           if (hits.length > 1) {
-            const list = hits.slice(0, 8).map((f) => `D${f.id}《${chunkTitle.get(f.id) ?? f.path}》`).join('\n')
+            const list = hits.slice(0, 8).map((f) => `D${dNum(f.id)}《${chunkTitle.get(f.id) ?? f.path}》`).join('\n')
             return `❌ memo_update：「${titleQuery}」匹配 ${hits.length} 篇，请用 id 精确指定：\n${list}`
           }
           target = hits[0]!
@@ -1636,7 +1641,7 @@ export function installTools(
         const reinjection = composeReinjection(
           workspace,
           content,
-          [`【改写目标】D${target.id}《${chunkTitle.get(target.id) ?? target.path}》——原路径重写，台账足迹保留`],
+          [`【改写目标】D${dNum(target.id)}《${chunkTitle.get(target.id) ?? target.path}》——原路径重写，台账足迹保留`],
           bucket,
         )
 
@@ -1723,7 +1728,8 @@ export function installTools(
           const files = workspace.store.files()
           const owners = workspace.store.chunkOwners()
           /* 双口径（与 memo_update 同规则）：D 编号展示口径是 chunk id，但历史上也接受 fileId。 */
-          const resolve = (d: number): number | null => files.find((f) => f.id === d)?.id ?? owners.get(d)?.fileId ?? null
+          /* chunk 优先（与 memo_update 同规则）：D 编号唯一口径 = chunk id。 */
+          const resolve = (d: number): number | null => owners.get(d)?.fileId ?? files.find((f) => f.id === d)?.id ?? null
           const dOfFile = (fid: number): number | null => {
             for (const [cid, owner] of owners) if (owner.fileId === fid) return cid
             return null
@@ -1805,11 +1811,11 @@ export function installTools(
           bucketFiles: workspace.store.files(bucket),
           bucketChunks: workspace.store.chunks(bucket),
         }))
+        /* chunk 优先（与 memo_update/memo_supersede 同规则）：D 编号唯一口径 = chunk id。 */
         const resolveFile = (id: number) => {
-          const byFile = bucketFiles.find((f) => f.id === id)
-          if (byFile) return byFile
           const ch = bucketChunks.find((c) => Number(c.id) === id)
-          return ch ? (bucketFiles.find((f) => f.id === ch.file_id) ?? null) : null
+          if (ch) return bucketFiles.find((f) => f.id === Number(ch.file_id)) ?? null
+          return bucketFiles.find((f) => f.id === id) ?? null
         }
         const srcMap = new Map<number, (typeof bucketFiles)[number]>()
         for (const id of rawIds) {
@@ -1830,9 +1836,15 @@ export function installTools(
           const ch = bucketChunks.find((c) => c.file_id === f.id)
           return (/^#\s+(.+)$/m.exec(String(ch?.content ?? '')) ?? [])[1] ?? basename(f.path)
         }
+        const chunkIdByFileMerge = new Map<number, number>()
+        for (const c of bucketChunks) {
+          const fid = Number(c.file_id)
+          if (!chunkIdByFileMerge.has(fid)) chunkIdByFileMerge.set(fid, Number(c.id))
+        }
+        const dNumMerge = (fid: number) => chunkIdByFileMerge.get(fid) ?? fid
 
         /* 溯源行：正文已有「合并自」则尊重原文，否则插在 Tag 行前（无 Tag 行则追加） */
-        const prov = `> 合并自 ${srcs.map((f) => `D${f.id}`).join(', ')}（${date} 退役归档，原文见 archive/）`
+        const prov = `> 合并自 ${srcs.map((f) => `D${dNumMerge(f.id)}`).join(', ')}（${date} 退役归档，原文见 archive/）`
         let full2 = content
         if (!content.includes('合并自')) {
           full2 = /^Tag:/m.test(content) ? content.replace(/^(Tag:.*)$/m, `${prov}\n$1`) : `${content}\n\n${prov}`
@@ -1844,8 +1856,8 @@ export function installTools(
           full2,
           [
             keepRow
-              ? `【合并源】${srcs.map((f) => `D${f.id}《${titleOf(f)}》`).join(' + ')} → 并入 D${keepRow.id}《${titleOf(keepRow)}》（保留篇身份/台账足迹）`
-              : `【合并源】${srcs.map((f) => `D${f.id}《${titleOf(f)}》`).join(' + ')} → 新篇（全部源归档退役）`,
+              ? `【合并源】${srcs.map((f) => `D${dNumMerge(f.id)}《${titleOf(f)}》`).join(' + ')} → 并入 D${dNumMerge(keepRow.id)}《${titleOf(keepRow)}》（保留篇身份/台账足迹）`
+              : `【合并源】${srcs.map((f) => `D${dNumMerge(f.id)}《${titleOf(f)}》`).join(' + ')} → 新篇（全部源归档退役）`,
           ],
           bucket,
         )
@@ -1910,7 +1922,7 @@ export function installTools(
           }
         })
         workspace.logger.info(
-          `memo_merge bucket=${bucket} ${keepRow ? `keep=D${keepRow.id}` : 'keep=new-file'} retired=${retired.map((f) => `D${f.id}`).join(',')} archive=${archived.length} 篇`,
+          `memo_merge bucket=${bucket} ${keepRow ? `keep=D${dNumMerge(keepRow.id)}` : 'keep=new-file'} retired=${retired.map((f) => `D${dNumMerge(f.id)}`).join(',')} archive=${archived.length} 篇`,
         )
         return `${result.report}\n\n【归档】${archived.join('；')}\n（源篇已退役：召回不再命中，原文 archive/ 可溯。）`
       },

@@ -102,6 +102,13 @@ export function patrolBucket(
   const fileById = new Map(files.map((f) => [f.id, f]))
 
   /* ① hub Tag 超限：tagFrequency 是库级口径（与 healthReport 一致）；分母用本桶篇数。 */
+  /* D 编号唯一口径 = chunk id（与 memo_recall 一致）；files 自增号会被抽号，不能当 D 号用。 */
+  const chunkIdByFile = new Map<number, number>()
+  for (const [cid, owner] of store.chunkOwners()) {
+    if (!chunkIdByFile.has(owner.fileId)) chunkIdByFile.set(owner.fileId, cid)
+  }
+  const dNum = (fid: number) => chunkIdByFile.get(fid) ?? fid
+
   if (scanned > 0) {
     const hubs = store
       .tagFrequency()
@@ -112,7 +119,7 @@ export function patrolBucket(
       if (!affected.length) continue
       const list = affected
         .slice(0, maxList)
-        .map((f) => `D${f.id}《${displayTitle(f.path)}》`)
+        .map((f) => `D${dNum(f.id)}《${displayTitle(f.path)}》`)
         .join('、')
       findings.push({
         kind: 'hub',
@@ -136,7 +143,7 @@ export function patrolBucket(
       findings.push({
         kind: 'untitled',
         fileIds: [f.id],
-        detail: `D${f.id}《${title ?? '（无标题行）'}》 ${basename(f.path)}`,
+        detail: `D${dNum(f.id)}《${title ?? '（无标题行）'}》 ${basename(f.path)}`,
         advice: `memo_update 提交新全文、首行补「# 标题」（标题是强检索信号；票 02 闸门已堵新增，此为存量残次品）`,
       })
     }
@@ -196,7 +203,7 @@ export function patrolBucket(
     members.sort((a, b) => a - b)
     const list = members
       .slice(0, maxList)
-      .map((id) => `D${id}《${displayTitle(fileById.get(id)!.path)}》`)
+      .map((id) => `D${dNum(id)}《${displayTitle(fileById.get(id)!.path)}》`)
       .join('、')
     findings.push({
       kind: 'near-dup',

@@ -58,6 +58,13 @@ export function consolidationCandidates(
   const files = store.files(bucket)
   if (files.length === 0) return { status: 'empty', candidates: [], checked: 0 }
   const chunks = store.chunks(bucket)
+  /* D 编号唯一口径 = chunk id（与 memo_recall 一致）：files 自增号会被抽号，不能当 D 号报。 */
+  const chunkIdByFile = new Map<number, number>()
+  for (const c of chunks) {
+    const fid = Number(c.file_id)
+    if (!chunkIdByFile.has(fid)) chunkIdByFile.set(fid, Number(c.id))
+  }
+  const dNum = (fid: number) => chunkIdByFile.get(fid) ?? fid
   const vecOf = new Map<number, Float32Array | null>()
   const titleOf = new Map<number, string>()
   const updatedOf = new Map<number, number>()
@@ -97,7 +104,7 @@ export function consolidationCandidates(
       overlapFileId: best.fileId,
       overlapTitle: titleOf.get(best.fileId) ?? '',
       overlapScore: best.score,
-      reason: `D${f.id}《${titleOf.get(f.id)}》：age=${Math.floor(ageDays)}d ≥ ${params.minAgeDays}d；recalls=${recalls} ≤ ${params.maxRecalls}；overlap=${best.score.toFixed(4)} vs 更新篇 D${best.fileId} ≥ ${params.overlapCosine}`,
+      reason: `D${dNum(f.id)}《${titleOf.get(f.id)}》：age=${Math.floor(ageDays)}d ≥ ${params.minAgeDays}d；recalls=${recalls} ≤ ${params.maxRecalls}；overlap=${best.score.toFixed(4)} vs 更新篇 D${dNum(best.fileId)} ≥ ${params.overlapCosine}`,
     })
   }
   candidates.sort((a, b) => b.overlapScore - a.overlapScore)
