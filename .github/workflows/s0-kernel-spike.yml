@@ -148,17 +148,30 @@ jobs:
           set -euo pipefail
           . "$HOME/.cargo/env"
           cd src/rust-vexus-lite
-          echo '=== cargo test --release ==='
+          echo '=== 1/2 主 crate：cargo test --release ==='
           set +e
           cargo test --release 2>&1 | tee /tmp/test.log
           RC=${PIPESTATUS[0]}
           set -e
+          echo "=== 2/2 依赖 crate：vcp-tdb-index（双曲/AVX 内核本体）==="
+          cd crates/vcp-tdb-index
+          set +e
+          cargo test --release 2>&1 | tee /tmp/test-tdb.log
+          RC2=${PIPESTATUS[0]}
+          set -e
           echo "test_exit=$RC" >> "$GITHUB_OUTPUT"
-          echo '=== 汇总 ==='
-          grep -E '^test result:' /tmp/test.log || echo '未捕获到 test result 行'
-          if [ "$RC" -ne 0 ]; then
-            echo "::warning::cargo test 退出码 $RC（详见日志；将作为闸门2证据如实记录）"
+          echo "test_tdb_exit=$RC2" >> "$GITHUB_OUTPUT"
+          if [ "$RC2" -ne 0 ]; then
+            echo "::warning::vcp-tdb-index 测试退出码 $RC2（详见日志）"
           fi
+          echo '=== 汇总 ==='
+          grep -E '^test result:' /tmp/test.log /tmp/test-tdb.log || echo '未捕获到 test result 行'
+          echo "=== 闸门2a 判定：主 crate=$RC / tdb crate=$RC2（0 为通过）==="
+          if [ "$RC" -ne 0 ] || [ "$RC2" -ne 0 ]; then
+            echo "::error::闸门2a 未通过：上游测试存在失败，禁止产出合格结论"
+            exit 1
+          fi
+          echo '闸门2a PASS：两个 crate 的测试全部通过'
 
       - name: '闸门2b · 最小读写闭环 smoke（无 AVX 回退路径实测）'
         run: |
