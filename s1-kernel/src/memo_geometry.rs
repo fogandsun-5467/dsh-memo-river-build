@@ -1,9 +1,4 @@
 //! memo_geometry —— VCP 2.0 复刻 P3：AGS 统一几何（Anchored Greedy Gram-Schmidt）。
-
-// S1：上游 storage.rs 需要 crate::memo_geometry::workspace::WorkspaceSlot。
-// 本仓不做 handoff（见下方面板说明），故挂最小替身。
-#[path = "memo_workspace_stub.rs"]
-pub(crate) mod workspace;
 //!
 //! 上游对照：/home/h/app/VCPToolBox-2.0/rust-vexus-lite/src/memo_geometry.rs（1346 行，HEAD 9aa1f67，
 //! tag p3-baseline-9aa1f67）。174a5e1→9aa1f67 的变化（744a698/b81d2e6 算子迭代、08c155d/45c9c3a perf）
@@ -33,6 +28,11 @@ pub(crate) mod workspace;
 //! - publication_gate/content_revision/with_registered_*：写路径走我方 open_readwrite 单事务
 //!   （BUG-0930 keepalive 契约），kbm_runtime_meta 幂等自建自 seed。
 //! - memmap2/bytemuck：内存 Vec<f64> 工作区（免新依赖），位语义同（mmap 读回的就是写入的 f64 位型）。
+
+// S1：上游 storage.rs 需要 crate::memo_geometry::workspace::WorkspaceSlot。
+// 本仓不做 handoff（见文首「不随移植」清单），故挂最小替身。
+#[path = "memo_workspace_stub.rs"]
+pub(crate) mod workspace;
 
 use crate::memo_artifact_builder::{open_readonly, open_readwrite};
 use napi::bindgen_prelude::*;
