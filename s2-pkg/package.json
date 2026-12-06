@@ -1,0 +1,56 @@
+{
+  "name": "@dsh-external/dsh-memo-river",
+  "version": "0.1.0",
+  "description": "把 VCPToolBox 的 TagMemo/RiverMemo 记忆算法（Tag 河流 + Rust 原生 DTSC/Topology V3 读出）接进 DSH：工作区级知识库 + 守护自维护 + 写作前注入旧 Tag 词汇",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/types/index.d.ts",
+  "files": [
+    "lib",
+    "kernel",
+    "bundle"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./bundle/cordis.patch.yml"
+      ]
+    }
+  },
+  "license": "BSD-3-Clause",
+  "dependencies": {
+    "undici": "^8.10.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.0.1-rc <2",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
+    "cordis": ">=4.0.0-rc <5",
+    "schemastery": "^3.18.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "cordis": {
+      "optional": true
+    },
+    "schemastery": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "build": "node scripts/setup.mjs",
+    "build:kernel": "node scripts/setup.mjs --kernel-only",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}
