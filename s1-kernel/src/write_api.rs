@@ -357,10 +357,15 @@ pub(crate) fn commit_ingestion_core(
                 a.3.push(file.diary_name.clone());
             }
 
+            // 只有真的写入过才推进代际：版本冲突被全部跳过时不得虚增
+            let wrote_anything = {
+                let guard = acc.lock().unwrap_or_else(|e| e.into_inner());
+                !guard.0.is_empty() || !guard.1.is_empty()
+            };
             Ok(WriteReceipt {
                 operation: "commitIngestionBatch".to_string(),
                 database_generation: 0,
-                facts_changed: true,
+                facts_changed: wrote_anything,
             })
         })
         .map_err(|e| format!("commitIngestionBatch 失败: {e}"))?
@@ -591,15 +596,16 @@ pub fn commit_delete_batch(
                 .optional()
                 .map_err(|e| format!("查 file_id 失败: {e}"))?;
             let Some(file_id) = file_id else { continue };
+            // 墓碑字段（含 chunk 计数）必须在删 chunks **之前**读，否则 COUNT 恒为 0
+            let (path_v, diary_v, chk_v, size_v, cc_v): (String, String, String, i64, i64) = tx
+                .query_row("SELECT path, diary_name, checksum, size, (SELECT COUNT(*) FROM chunks WHERE file_id = ?1) FROM files WHERE id = ?1",
+                    [file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| format!("读墓碑字段失败: {e}"))?;
             tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])
                 .map_err(|e| format!("删 chunks 失败: {e}"))?;
             tx.execute("DELETE FROM file_tags WHERE file_id = ?1", [file_id])
                 .map_err(|e| format!("删 file_tags 失败: {e}"))?;
             // D-4：写墓碑（对齐上游 migration_deleted_files），供重灌判定
-            let (path_v, diary_v, chk_v, size_v, cc_v): (String, String, String, i64, i64) = tx
-                .query_row("SELECT path, diary_name, checksum, size, (SELECT COUNT(*) FROM chunks WHERE file_id = ?1) FROM files WHERE id = ?1",
-                    [file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-                .map_err(|e| format!("读墓碑字段失败: {e}"))?;
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
             tx.execute(
                 "INSERT INTO migration_deleted_files (old_path, old_diary_name, checksum, size, chunk_count, deleted_at, expires_at)
