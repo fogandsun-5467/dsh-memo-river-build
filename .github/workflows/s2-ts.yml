@@ -1,0 +1,58 @@
+name: s2-ts
+
+# S2b：对插件源做 TS 类型检查（不产出最终包，只验编译）
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container: node:24-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装依赖（peer 类型 + typescript）
+        run: |
+          set -euo pipefail
+          cd s2-pkg
+          npm install --no-save --no-audit --no-fund \
+            typescript@^5.9.0 @types/node@^24 \
+            @deepseek-ai/dsh-llm @deepseek-ai/dsh-tools cordis schemastery 2>&1 | tail -5
+          ls node_modules/@deepseek-ai | head
+
+      - name: tsc 类型检查
+        run: |
+          set -euo pipefail
+          cd s2-pkg
+          set +e
+          ./node_modules/.bin/tsc -p tsconfig.json --noEmit 2>&1 | tee /tmp/tsc.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "tsc_exit=$RC"
+          echo '=== 错误摘要 ==='
+          grep -E 'error TS' /tmp/tsc.log | head -40 || echo '(无错误)'
+          if [ "$RC" -ne 0 ]; then echo "::error::tsc 失败"; exit 1; fi
+          echo 'S2_TS_PASS'
+
+      - name: 编译产物（tsc 真实输出，验证能生成 lib）
+        run: |
+          set -euo pipefail
+          cd s2-pkg
+          ./node_modules/.bin/tsc -p tsconfig.json 2>&1 | tail -5
+          ls -l lib/ | head -10
+          test -f lib/store.js && echo 'LIB_STORE_OK'
+          test -f lib/index.js && echo 'LIB_INDEX_OK'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s2-ts-logs
+          path: /tmp/tsc.log
+          retention-days: 14
