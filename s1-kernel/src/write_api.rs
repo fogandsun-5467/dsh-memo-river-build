@@ -346,8 +346,9 @@ pub(crate) fn commit_diary_core(
     chunk_vec: &[f32],
 ) -> std::result::Result<String, String> {
     let chunk_vec: Vec<f32> = chunk_vec.to_vec();
-    let mut file_id_out: i64 = 0;
-    let mut chunk_id_out: i64 = 0;
+    // move 闭包带不出局部变量，用共享句柄回传
+    let ids = std::sync::Arc::new(std::sync::Mutex::new((0i64, 0i64)));
+    let ids_w = std::sync::Arc::clone(&ids);
 
     storage::with_registered_write(db_path, move |tx| {
         let now = std::time::SystemTime::now()
@@ -365,20 +366,22 @@ pub(crate) fn commit_diary_core(
         )
         .map_err(|e| format!("upsert files 失败: {e}"))?;
 
-        file_id_out = tx
+        let fid: i64 = tx
             .query_row("SELECT id FROM files WHERE path = ?1", [&path], |r| r.get(0))
             .map_err(|e| format!("读 file_id 失败: {e}"))?;
+        *ids_w.lock().unwrap_or_else(|e| e.into_inner()) = (fid, 0);
 
-        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id_out])
+        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [fid])
             .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
 
         let blob: Option<Vec<u8>> = if chunk_vec.is_empty() { None } else { Some(f32_bytes(&chunk_vec)) };
         tx.execute(
             "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, 0, ?2, ?3)",
-            rusqlite::params![file_id_out, content, blob],
+            rusqlite::params![fid, content, blob],
         )
         .map_err(|e| format!("insert chunk 失败: {e}"))?;
-        chunk_id_out = tx.last_insert_rowid();
+        let cid = tx.last_insert_rowid();
+        *ids_w.lock().unwrap_or_else(|e| e.into_inner()) = (fid, cid);
 
         let mut removed: Vec<i64> = Vec::new();
         {
@@ -386,7 +389,7 @@ pub(crate) fn commit_diary_core(
                 .prepare("DELETE FROM file_tags WHERE file_id = ?1 RETURNING tag_id")
                 .map_err(|e| format!("prepare 回收 file_tags 失败: {e}"))?;
             let rows = stmt
-                .query_map([file_id_out], |r| r.get::<_, i64>(0))
+                .query_map([fid], |r| r.get::<_, i64>(0))
                 .map_err(|e| format!("query 回收 file_tags 失败: {e}"))?;
             for row in rows {
                 removed.push(row.map_err(|e| format!("read 回收 tag_id 失败: {e}"))?);
@@ -397,7 +400,7 @@ pub(crate) fn commit_diary_core(
             // position 1-based（VCP 约定）
             tx.execute(
                 "INSERT OR IGNORE INTO file_tags (file_id, tag_id, position) VALUES (?1, ?2, ?3)",
-                rusqlite::params![file_id_out, tag_id, (i as i64) + 1],
+                rusqlite::params![fid, tag_id, (i as i64) + 1],
             )
             .map_err(|e| format!("insert file_tags 失败: {e}"))?;
         }
@@ -418,7 +421,8 @@ pub(crate) fn commit_diary_core(
     })
     .map_err(|e| format!("commitDiaryWithTagIds 失败: {e}"))?;
 
-    Ok(serde_json::json!({ "fileId": file_id_out, "chunkId": chunk_id_out }).to_string())
+    let (fid, cid) = *ids.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(serde_json::json!({ "fileId": fid, "chunkId": cid }).to_string())
 }
 
 /// 按名字 upsert 一个 Tag，返回 tag_id（对齐 store.ts#upsertTag）。
@@ -440,13 +444,15 @@ pub(crate) fn upsert_tag_core(
     blob: Option<Vec<u8>>,
 ) -> std::result::Result<i64, String> {
     let key = name.clone();
-    let mut id: i64 = 0;
+    // 闭包是 move 的：普通变量写进去出不来，必须用共享句柄带回结果
+    let id_out = std::sync::Arc::new(std::sync::Mutex::new(0i64));
+    let id_w = std::sync::Arc::clone(&id_out);
     storage::with_registered_write(db_path, move |tx| {
         let existing: Option<i64> = tx
             .query_row("SELECT id FROM tags WHERE name = ?1", [&key], |r| r.get(0))
             .optional()
             .map_err(|e| format!("查 tag 失败: {e}"))?;
-        id = match existing {
+        let id = match existing {
             Some(found) => {
                 if let Some(bytes) = blob {
                     tx.execute(
@@ -466,6 +472,7 @@ pub(crate) fn upsert_tag_core(
                 tx.last_insert_rowid()
             }
         };
+        *id_w.lock().unwrap_or_else(|e| e.into_inner()) = id;
         Ok(WriteReceipt {
             operation: "upsertTag".into(),
             database_generation: 0,
@@ -473,7 +480,8 @@ pub(crate) fn upsert_tag_core(
         })
     })
     .map_err(|e| format!("upsertTag 失败: {e}"))?;
-    Ok(id)
+    let final_id = *id_out.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(final_id)
 }
 
 /// 删文件（tombstone + 清 chunks/file_tags + 删 files 行）。
