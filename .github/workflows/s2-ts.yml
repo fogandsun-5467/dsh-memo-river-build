@@ -35,7 +35,9 @@ jobs:
           tail -12 /tmp/npm.log
           if [ "$NPMRC" -ne 0 ]; then echo "::error::npm install 失败 rc=$NPMRC"; exit 1; fi
           echo '--- 已装的关键包 ---'
-          ls node_modules/@deepseek-ai | head
+          # 同样不能用 `| head`（会 SIGPIPE 掉 ls，pipefail 判失败）
+          ls node_modules/@deepseek-ai > /tmp/pkgs.txt 2>&1 || true
+          head -10 /tmp/pkgs.txt
           node -e "for(const p of ['@deepseek-ai/dsh','cordis','schemastery','undici','@deepseek-ai/dsh-tools','@deepseek-ai/dsh-llm']){try{console.log(p,require('/tmp/deps/node_modules/'+p+'/package.json').version)}catch(e){console.log(p,'MISSING')}}"
           cd /workspace/s2-pkg 2>/dev/null || cd "$GITHUB_WORKSPACE/s2-pkg"
           rm -rf node_modules
