@@ -30,6 +30,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     container: node:24-bookworm   # Debian 12 / glibc 2.36，与 NAS 一致
+    # 容器默认 shell 是 sh（dash），不支持 pipefail / PIPESTATUS；显式用 bash。
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: 检出构建仓（提供 smoke 脚本与源码一致性清单）
         uses: actions/checkout@v4
@@ -42,11 +46,23 @@ jobs:
           git init -q src
           cd src
           git remote add origin "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch -q --depth 1 origin "$SHA"
-          git checkout -q FETCH_HEAD
+          # 优先按 SHA 浅取；GitHub 有时拒绝 arbitrary SHA，则退回拉 main 再校验
+          if git fetch -q --depth 1 origin "$SHA" 2>/dev/null; then
+            echo "已按 SHA 浅取"
+            git checkout -q FETCH_HEAD
+          else
+            echo "按 SHA 拉取失败，回退：拉 main 后校验祖先关系"
+            git fetch -q --depth 200 origin main
+            git checkout -q FETCH_HEAD
+            if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+              git fetch -q --unshallow origin 2>/dev/null || git fetch -q origin main
+              git checkout -q "$SHA"
+            fi
+          fi
           ACTUAL=$(git rev-parse HEAD)
           echo "actual_sha=$ACTUAL" >> "$GITHUB_OUTPUT"
           echo "上游实际 SHA: $ACTUAL"
+          git log -1 --format='%H %cs %s'
           test "$ACTUAL" = "$SHA" || { echo "::error::SHA 不符：期望 $SHA 实际 $ACTUAL"; exit 1; }
 
       # ───────── 闸门 1：源码一致性 ─────────
