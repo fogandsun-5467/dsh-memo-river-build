@@ -442,12 +442,37 @@ export class MemoEngine {
     const ti = this.tagIndex
     const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.kbm })
     const t0 = Date.now()
-    const result = (await this.withNative(() =>
-      ti.rebuildMemoArtifact(this.options.store.dbPath, input),
-    )) as NativeMemoArtifactBuildResult
-    const unchanged = !force && this.artifact?.artifactSig === result.artifactSig
     const dbPath = this.options.store.dbPath
     const modelSig = this.options.modelSig
+
+    /* ── F2（P0-1）：几何必须**先于** rebuild ────────────────────────────────
+     * builder 会拿 tagmemo_artifacts(unified_geometry).graph_generation 与当前
+     * kbm_runtime_meta.memo_tag_facts 比对，不一致直接抛
+     * DERIVED_DEPENDENCY_CONFLICT: geometry facts are stale。
+     * 而写入会经触发器推进 memo_tag_facts → 几何若不先重算，rebuild 必失败。
+     * 原顺序（rebuild 在前、几何在后）构成死锁：rebuild 要新几何才放行，
+     * 几何却排在 rebuild 成功之后。
+     * 代价：未换代时 runMemoGeometry 命中缓存（实测 2–9ms），可接受。
+     * 失败不在此抛出：让 builder 给出它自己的诊断，避免掩盖真实原因。 */
+    if (this.mod && typeof this.mod.runMemoGeometry === 'function') {
+      try {
+        await this.withNative(() =>
+          this.mod!.runMemoGeometry!(
+            dbPath,
+            modelSig,
+            JSON.stringify(bag(this.kbm.geometry)),
+            this.options.dimension,
+          ),
+        )
+      } catch {
+        /* 见上：交由 rebuild 报出具体冲突 */
+      }
+    }
+
+    const result = (await this.withNative(() =>
+      ti.rebuildMemoArtifact(dbPath, input),
+    )) as NativeMemoArtifactBuildResult
+    const unchanged = !force && this.artifact?.artifactSig === result.artifactSig
 
     const assets: ArtifactState['assets'] = unchanged && this.artifact
       ? this.artifact.assets
