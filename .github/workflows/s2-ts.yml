@@ -23,10 +23,19 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/deps && mkdir -p /tmp/deps && cd /tmp/deps
           npm init -y >/dev/null 2>&1
+          # 注意：不要用 `| tail -N`——tail 提前关管道会让 npm 收到 SIGPIPE，
+          # 配合 set -o pipefail 会把成功安装误判成失败（实测 exit 141）。
+          set +e
           npm install --no-audit --no-fund --legacy-peer-deps \
             typescript@5 @types/node@24 undici \
-            "@deepseek-ai/dsh@0.2.2-rc.5" 2>&1 | tail -8
+            "@deepseek-ai/dsh@0.2.2-rc.5" > /tmp/npm.log 2>&1
+          NPMRC=$?
+          set -e
+          tail -12 /tmp/npm.log
+          if [ "$NPMRC" -ne 0 ]; then echo "::error::npm install 失败 rc=$NPMRC"; exit 1; fi
+          echo '--- 已装的关键包 ---'
           ls node_modules/@deepseek-ai | head
+          node -e "for(const p of ['@deepseek-ai/dsh','cordis','schemastery','undici','@deepseek-ai/dsh-tools','@deepseek-ai/dsh-llm']){try{console.log(p,require('/tmp/deps/node_modules/'+p+'/package.json').version)}catch(e){console.log(p,'MISSING')}}"
           cd /workspace/s2-pkg 2>/dev/null || cd "$GITHUB_WORKSPACE/s2-pkg"
           rm -rf node_modules
           ln -s /tmp/deps/node_modules node_modules
