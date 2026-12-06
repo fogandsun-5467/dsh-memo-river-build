@@ -93,6 +93,7 @@ interface NativeKernel {
   pruneSupersessions(dbPath: string): number
   upsertTag(dbPath: string, name: string, vector: Float32Array): number
   commitDiaryWithTagIds(dbPath: string, planJson: string, chunkVector: Float32Array): string
+  checkpointStore(dbPath: string): string
   rawQueryJson(dbPath: string, sql: string, paramsJson?: string | null): string
   rawExec(dbPath: string, sql: string, paramsJson?: string | null): number
 }
@@ -279,6 +280,11 @@ export class KnowledgeStore {
         },
       ]),
     )
+  }
+
+  /** 强制 WAL checkpoint，返回诊断串（供 checkpointAllWorkspaces 记日志）。 */
+  checkpoint(): string {
+    return String(kernel().checkpointStore(this.dbPath))
   }
 
   counts(): { tags: number; files: number; chunks: number; fileTags: number } {
