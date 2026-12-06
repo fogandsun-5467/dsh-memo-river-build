@@ -1,0 +1,218 @@
+# 记忆河流（Memo River）— agent preset 声明 + 插件主体
+#
+# 这是**本仓的 bundle patch**：`package.json` 的 `dsh.bundle.patch` 指向本文件，
+# 因此 `plugin_manager install_bundle <仓库根>` 一次完成「装包 + 选 bundle + 挂预设」。
+#
+# 生成源：DSH 0.2.2-rc.5 出厂 `standard` 预设
+#   （app.asar\dsh\node_modules\@deepseek-ai\dsh-web-app\presets\standard.patch.yml）
+# 逐行复制后**只插入**一个私有分组 `memo-river`；其余行与出厂保持逐字一致——
+# 宿主升级时拿新版 standard.patch.yml 重新对齐即可，不要在这里发明新行。
+#
+# 历史：2026-09 版是照 0.1.7 的 standard 手抄的，到 0.2.x 已漂移
+# （tool-ralph / tool-subagent backgroundMode / persona {{cwd}} 等都变了），
+# 直接装会在挂载期报错。本版按 0.2.2 出厂件重写（2026-11-25）。
+#
+# 平台差异（同一份 patch 两平台通用，值用 !!js 分岔）：
+#   · 嵌入主端点：Windows = 本机 llama.cpp 8091 / Qwen3-Embedding-0.6B；
+#                 Linux   = 本机 bge-m3 8099，远端 OpenRouter 作保底泳道。
+#   · native.kernel：两平台都用 'reimpl'（本仓 kernel/ 复刻）；'vcp' 需要上游
+#     rust-vexus-lite 二进制，只在装了 VCPToolBox 的机器上可用。
+#   · 调参面板 dsh-memo-tuner 是独立的 client 包，本仓不含其构建产物；
+#     未安装该包的环境（如本机）默认 disabled，装好后把 disabled 去掉即可。
+
+- insert:
+    - id: preset-memo-river
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: memo-river
+        name: "记忆河流（Memo River）"
+        description: "VCPToolBox TagMemo/RiverMemo 记忆算法接入：每轮被动注入相关日记片段（带 role/Ω 证据分级），写入前强制回注旧 Tag 词汇，守护循环做语料体检（连通性/枢纽度）。"
+        order: 2
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+
+          # ── 记忆河流（本预设的私有能力，DESIGN.md §5.1）─────────────────────────
+          # 只在 isolate 里放本插件自己的命名空间：`llm` / `systemPrompt` / `tools` /
+          # `webServer` 必须留给宿主注册表——一旦写进 isolate，本行解析不到服务，
+          # 注入与工具会静默失效（DESIGN §5.2）。
+          - id: memo-river
+            name: cordis:group
+            group: true
+            isolate:
+              memoRiver: true
+            config:
+              - id: memo-river-plugin
+                name: '@dsh-external/dsh-memo-river'
+                config:
+                  workspaceScoped: true
+                  intervalMs: 900000           # 守护循环 15 分钟
+                  # providerOrder：把 OpenRouter 的按价负载均衡钉到单一 provider。
+                  # 不定它时同一文本会被路由到 DeepInfra/Parasail 两家，逐元素差
+                  # 3.8e-4~7.3e-4（逐位不可复现，见 scripts/probe-embed-provider-routing.mjs）。
+                  # 本地端点（Windows 8091 / Linux 8099）不吃这个键。
+                  # 嵌入端点：全部可用环境变量覆盖，免改 YAML（同一份 patch 谁都能用）：
+                  #   MEMO_EMBED_URL / MEMO_EMBED_API_KEY / MEMO_EMBED_MODEL / MEMO_EMBED_DIM
+                  #   MEMO_EMBED_FALLBACK_URL / _KEY / _MODEL / _PROVIDER
+                  # 维度必须等于模型真实输出维度（插件不发 dimensions 参数）。
+                  embed:
+                    apiUrl: !!js "process.env.MEMO_EMBED_URL || (process.platform === 'win32' ? 'http://127.0.0.1:8091' : 'http://127.0.0.1:8099')"
+                    apiKey: !!js "process.env.MEMO_EMBED_API_KEY || 'local'"
+                    model: !!js "process.env.MEMO_EMBED_MODEL || (process.platform === 'win32' ? 'Qwen3-Embedding-0.6B' : 'baai/bge-m3')"
+                    dimension: !!js "Number(process.env.MEMO_EMBED_DIM || 1024)"
+                    fallbackApiUrl: !!js "process.env.MEMO_EMBED_FALLBACK_URL || (process.platform === 'win32' ? '' : 'https://openrouter.ai/api')"
+                    fallbackApiKey: !!js "process.env.MEMO_EMBED_FALLBACK_KEY || (process.platform === 'win32' ? '' : (process.env.TAG_EMBED_KEY || ''))"
+                    fallbackModel: !!js "process.env.MEMO_EMBED_FALLBACK_MODEL || (process.platform === 'win32' ? '' : 'baai/bge-m3')"
+                    fallbackProviderOrder: !!js "process.env.MEMO_EMBED_FALLBACK_PROVIDER || (process.platform === 'win32' ? '' : 'Parasail')"
+                  inject:
+                    gate: true
+                    k: 3
+                    # 3500 让三条入选都带 240 字片段（2026-09-12 口径）；::Truncate 语义不变。
+                    tokenBudget: 3500
+                    mode: 'topology_v3'
+                    # 时间锚 7 分钟 + 汇报轮锚 2 轮（2026-09-13 口径）。
+                    writeNudgeEveryMinutes: 7
+                    writeNudgeEveryTurns: 2
+                    # 门控只看**当前这条用户消息**的向量；检索仍用 queryLookback 窗口。
+                    gateOnCurrentMessage: true
+                    # 注入路径嵌入短超时。本地端点常态 40-60ms，超时是上限不是等待量；
+                    # 远端保底泳道长尾实测 11.3s，15s 覆盖它。
+                    embedTimeoutMs: 15000
+                  native:
+                    kernel: 'reimpl'
+                    # vcpRoot 只用来读 rag_params.json；从「插件包自身位置」解析，跨机器免改。
+                    vcpRoot: !!js "(function(){try{return process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@dsh-external/dsh-memo-river/package.json'))}catch(e){return process.cwd()}})()"
+
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js "process.platform === 'win32'"
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js "process.platform !== 'win32'"
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js "process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')"
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true
+
+# ── GUI 调参面板（client 半面，常驻 entry）──────────────────────────────────
+# 面板本体由插件自己的 webServer 路由提供（/memo-river/tuning[/panel]）；
+# 本行只负责让 client-modules 扫到一个 entry 去挂 client 半面。
+# 未安装 @dsh-external/dsh-memo-tuner 包的环境请保持 disabled。
+- insert:
+    - id: dsh-memo-tuner
+      name: '@dsh-external/dsh-memo-tuner'
+      disabled: true
