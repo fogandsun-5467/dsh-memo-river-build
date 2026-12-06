@@ -273,7 +273,8 @@ pub fn clear_supersession(db_path: String, old_file_id: i64) -> Result<i64> {
         })
     })
     .map_err(|e| Error::from_reason(format!("clearSupersession 失败: {e}")))?;
-    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
+    let out = *changes.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(out)
 }
 
 /// 清理源篇已不存在的悬挂行，返回清理条数。
@@ -297,7 +298,8 @@ pub fn prune_supersessions(db_path: String) -> Result<i64> {
         })
     })
     .map_err(|e| Error::from_reason(format!("pruneSupersessions 失败: {e}")))?;
-    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
+    let out = *changes.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(out)
 }
 
 /// 强制 WAL checkpoint（对齐旧 store.ts#checkpoint 的用途）。
@@ -400,5 +402,6 @@ pub fn raw_exec(db_path: String, sql: String, params_json: Option<String>) -> Re
         })
     })
     .map_err(|e| Error::from_reason(format!("rawExec 失败: {e}")))?;
-    Ok(*changes.lock().unwrap_or_else(|e| e.into_inner()))
+    let out = *changes.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(out)
 }
