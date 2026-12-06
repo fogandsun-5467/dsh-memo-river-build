@@ -360,7 +360,9 @@ pub fn raw_exec(db_path: String, sql: String, params_json: Option<String>) -> Re
             .collect();
         let refs: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
         changes = if refs.is_empty() {
-            tx.execute(&sql, []).map_err(|e| format!("rawExec 失败: {e}"))? as i64
+            // 无参数：可能是多语句 DDL，用 execute_batch（execute 不支持多语句）
+            tx.execute_batch(&sql).map_err(|e| format!("rawExec 失败: {e}"))?;
+            0i64
         } else {
             tx.execute(&sql, refs.as_slice())
                 .map_err(|e| format!("rawExec 失败: {e}"))? as i64

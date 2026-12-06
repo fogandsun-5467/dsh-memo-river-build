@@ -307,6 +307,175 @@ pub(crate) fn commit_ingestion_core(
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
+/// 按 **tagId** 写一篇日记（对齐 store.ts#writeDiary 的入参契约）。
+/// 返回 `{"fileId":n,"chunkId":n}`。
+#[napi(js_name = "commitDiaryWithTagIds")]
+pub fn commit_diary_with_tag_ids(
+    db_path: String,
+    plan_json: String,
+    chunk_vector: Float32Array,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DiaryInput {
+        path: String,
+        diary_name: String,
+        checksum: String,
+        mtime: i64,
+        size: i64,
+        content: String,
+        tag_ids: Vec<i64>,
+    }
+    let input: DiaryInput = serde_json::from_str(&plan_json)
+        .map_err(|e| Error::from_reason(format!("diary plan 解析失败: {e}")))?;
+    let chunk_vec = chunk_vector.to_vec();
+    commit_diary_core(&db_path, input.path, input.diary_name, input.checksum, input.mtime, input.size, input.content, input.tag_ids, &chunk_vec)
+        .map_err(Error::from_reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_diary_core(
+    db_path: &str,
+    path: String,
+    diary_name: String,
+    checksum: String,
+    mtime: i64,
+    size: i64,
+    content: String,
+    tag_ids: Vec<i64>,
+    chunk_vec: &[f32],
+) -> std::result::Result<String, String> {
+    let chunk_vec: Vec<f32> = chunk_vec.to_vec();
+    let mut file_id_out: i64 = 0;
+    let mut chunk_id_out: i64 = 0;
+
+    storage::with_registered_write(db_path, move |tx| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        tx.execute(
+            "INSERT INTO files (path, diary_name, checksum, mtime, size, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET diary_name = excluded.diary_name,
+               checksum = excluded.checksum, mtime = excluded.mtime,
+               size = excluded.size, updated_at = excluded.updated_at",
+            rusqlite::params![path, diary_name, checksum, mtime, size, now],
+        )
+        .map_err(|e| format!("upsert files 失败: {e}"))?;
+
+        file_id_out = tx
+            .query_row("SELECT id FROM files WHERE path = ?1", [&path], |r| r.get(0))
+            .map_err(|e| format!("读 file_id 失败: {e}"))?;
+
+        tx.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id_out])
+            .map_err(|e| format!("清旧 chunks 失败: {e}"))?;
+
+        let blob: Option<Vec<u8>> = if chunk_vec.is_empty() { None } else { Some(f32_bytes(&chunk_vec)) };
+        tx.execute(
+            "INSERT INTO chunks (file_id, chunk_index, content, vector) VALUES (?1, 0, ?2, ?3)",
+            rusqlite::params![file_id_out, content, blob],
+        )
+        .map_err(|e| format!("insert chunk 失败: {e}"))?;
+        chunk_id_out = tx.last_insert_rowid();
+
+        let mut removed: Vec<i64> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM file_tags WHERE file_id = ?1 RETURNING tag_id")
+                .map_err(|e| format!("prepare 回收 file_tags 失败: {e}"))?;
+            let rows = stmt
+                .query_map([file_id_out], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query 回收 file_tags 失败: {e}"))?;
+            for row in rows {
+                removed.push(row.map_err(|e| format!("read 回收 tag_id 失败: {e}"))?);
+            }
+        }
+
+        for (i, tag_id) in tag_ids.iter().enumerate() {
+            // position 1-based（VCP 约定）
+            tx.execute(
+                "INSERT OR IGNORE INTO file_tags (file_id, tag_id, position) VALUES (?1, ?2, ?3)",
+                rusqlite::params![file_id_out, tag_id, (i as i64) + 1],
+            )
+            .map_err(|e| format!("insert file_tags 失败: {e}"))?;
+        }
+
+        for tag_id in &removed {
+            tx.execute(
+                "DELETE FROM tags WHERE id = ?1 AND id NOT IN (SELECT tag_id FROM file_tags)",
+                [*tag_id],
+            )
+            .map_err(|e| format!("GC 零引用 tag 失败: {e}"))?;
+        }
+
+        Ok(WriteReceipt {
+            operation: "commitDiaryWithTagIds".to_string(),
+            database_generation: 0,
+            facts_changed: true,
+        })
+    })
+    .map_err(|e| format!("commitDiaryWithTagIds 失败: {e}"))?;
+
+    Ok(serde_json::json!({ "fileId": file_id_out, "chunkId": chunk_id_out }).to_string())
+}
+
+/// 按名字 upsert 一个 Tag，返回 tag_id（对齐 store.ts#upsertTag）。
+/// vector 传空数组 = 不写向量（与 store.ts 的 vector? 语义一致）。
+#[napi(js_name = "upsertTag")]
+pub fn upsert_tag(db_path: String, name: String, vector: Float32Array) -> Result<i64> {
+    let blob: Option<Vec<u8>> = {
+        let v = vector.to_vec();
+        if v.is_empty() { None } else { Some(f32_bytes(&v)) }
+    };
+    let tag_id = upsert_tag_core(&db_path, name, blob)
+        .map_err(Error::from_reason)?;
+    Ok(tag_id)
+}
+
+pub(crate) fn upsert_tag_core(
+    db_path: &str,
+    name: String,
+    blob: Option<Vec<u8>>,
+) -> std::result::Result<i64, String> {
+    let key = name.clone();
+    let mut id: i64 = 0;
+    storage::with_registered_write(db_path, move |tx| {
+        let existing: Option<i64> = tx
+            .query_row("SELECT id FROM tags WHERE name = ?1", [&key], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("查 tag 失败: {e}"))?;
+        id = match existing {
+            Some(found) => {
+                if let Some(bytes) = blob {
+                    tx.execute(
+                        "UPDATE tags SET vector = ?1 WHERE id = ?2",
+                        rusqlite::params![bytes, found],
+                    )
+                    .map_err(|e| format!("更新 tag 向量失败: {e}"))?;
+                }
+                found
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO tags (name, vector) VALUES (?1, ?2)",
+                    rusqlite::params![key, blob],
+                )
+                .map_err(|e| format!("insert tag 失败: {e}"))?;
+                tx.last_insert_rowid()
+            }
+        };
+        Ok(WriteReceipt {
+            operation: "upsertTag".into(),
+            database_generation: 0,
+            facts_changed: false, // 建 Tag 本身不推进代际（与写日记同事务时才由那次写推进）
+        })
+    })
+    .map_err(|e| format!("upsertTag 失败: {e}"))?;
+    Ok(id)
+}
+
 /// 删文件（tombstone + 清 chunks/file_tags + 删 files 行）。
 #[napi(js_name = "commitDeleteBatch")]
 pub fn commit_delete_batch(
