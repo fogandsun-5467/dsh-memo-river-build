@@ -733,7 +733,17 @@ export function recallFailureNotice(
   for (const pool of [claimedMsgs, history]) {
     for (let i = pool.length - 1; i >= 0; i--) {
       if (isRealUserMessage(pool[i])) {
-        currentUserText = messageText(pool[i]).trim()
+        /* 长度上限（2026-12-07，实测 embed-http-400 的根因）：
+         * 这条文本会作为**门控锚**原样送进嵌入端点（recall.ts 的 anchorTexts），
+         * 而嵌入模型吃的是 **token** 不是字符——实测同一端点 bge-m3：
+         *   中文 8,500 字（~8,500 tok）→ 200；中文 10,290 字 → **400**
+         *   英文 50,000 字符（~9,000 tok）→ 200；英文 100,000 字符 → 400
+         * 即上限落在 ~9k–10k token。中文几乎一字一 token，所以「上万字的用户消息」
+         * 会直接把整轮注入打成 embed-failed（Promise.all 全有或全无）。
+         * queryField 有 slice(-4000)、助手锚有 slice(0,1200)，唯独这里没有上限。
+         * 取 8192：既覆盖本轮实测通过区（9,200 字仍 200），又留出足够余量；
+         * 门控只需判断「这轮该不该注入」，最近 8192 字足够。保留尾部 = 越近越相关。 */
+        currentUserText = messageText(pool[i]).trim().slice(-8192)
         break
       }
     }
