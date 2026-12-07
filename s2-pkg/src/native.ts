@@ -401,6 +401,34 @@ export class MemoEngine {
   }
 
   /** reloadDiaryIndex 的无闸变体（临界区内用；本体现在不碰 native AsyncTask，纯内存）。 */
+  /**
+   * 重建 **tag 索引**（整库扫 `tags` 表）——与 `reloadDiaryIndexLocked` 是两件事。
+   *
+   * 为什么必须有它：`loadLocked` 只在**进程启动那一刻**录一次 tag 索引。作者当时的假设是
+   * 「tag 索引与日记写入无关，保持不动」（见 reloadDiaryIndexLocked 注释），但**写入会创建新 Tag**。
+   * 若进程启动时库是空的（新建库 / 清库 / 首次安装），内存 tag 索引就永远空着：
+   * 查询侧匹配不到任何 Tag → 没有种子 → river 零节点零边 → `Ω=0.010 collapsed`、
+   * `score === knn`。实测诊断：`artifactNodes=5`（图是好的）但 `queryTagSqlBatches=0`
+   * （查询 Tag 一条都没取），重启进程后同一库同一查询立刻回到 `Ω=0.975 dense`。
+   *
+   * 代价：整表扫描；只在「脏」时触发（写入方置脏），不是每次读都付。
+   */
+  async reloadTagIndexLocked(): Promise<void> {
+    if (!this.mod) return
+    const mod = this.mod
+    const dim = this.options.dimension
+    const tagIndex = new mod.VexusIndex(dim, 512)
+    await this.withNative(() => tagIndex.recoverFromSqlite(this.options.store.dbPath, 'tags', null))
+    this.tagIndex = tagIndex
+    if (typeof mod.NativeKnowledgeRuntime === 'function') {
+      const runtime = new mod.NativeKnowledgeRuntime(tagIndex)
+      if (this.diaryIndex) runtime.registerDiaryIndex(this.options.diaryName, this.diaryIndex)
+      this.runtime = runtime
+    }
+    // 索引换代 ⇒ 下一次 ensureArtifact 重新比对。
+    this.artifact = null
+  }
+
   async reloadDiaryIndexLocked(): Promise<void> {
     if (!this.mod) return
     const mod = this.mod
@@ -463,8 +491,13 @@ export class MemoEngine {
   /** 队列内的真实构建体。调用方必须已经持有引擎临界区（`runExclusive` 或 `ensureArtifact`）。 */
   async ensureArtifactLocked(force = false): Promise<ArtifactState> {
     if (!this.tagIndex) throw new Error('engine-not-loaded')
-    /* 资产脏时即便调用方没传 force 也强制重建——读路径自愈的兜底。 */
-    if (this.artifactDirty) force = true
+    /* 资产脏时即便调用方没传 force 也强制重建——读路径自愈的兜底。
+     * 且必须**连 tag 索引一起重建**：只重建资产不刷 tag 索引，查询侧仍然匹配不到 Tag
+     * （queryTagSqlBatches=0），种子为空，Ω 依旧落地板。 */
+    if (this.artifactDirty) {
+      force = true
+      await this.reloadTagIndexLocked()
+    }
     const ti = this.tagIndex
     const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.kbm })
     const t0 = Date.now()
