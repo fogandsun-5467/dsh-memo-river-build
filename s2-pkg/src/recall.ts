@@ -582,6 +582,9 @@ export async function recall(
     const observed = await engine.runExclusive(async () => {
       // 临界区内只走 *Locked 变体（锁序纪律：Q2 内不得再拿 Q1，见 native.ts 死锁注释）。
       if (!engine.isLoaded) await engine.loadLocked()
+      /* 资产脏（写入后后台重建被跳过、或与本次召回竞争）⇒ 先刷日记索引，再强制重建。
+       * 不做这一步的代价：整条图遍历没有种子 → Ω 落到地板 0.010 collapsed、score===knn。 */
+      if (engine.isArtifactDirty) await engine.reloadDiaryIndexLocked()
       await engine.ensureArtifactLocked()
       const pipe = await engine.runPipeline(
         options.queryId,

@@ -289,6 +289,20 @@ export class MemoEngine {
   private queue: Promise<unknown> = Promise.resolve()
   /** 单飞：同一次资产构建被并发请求时只跑一遍（不是每个调用者各建一次）。 */
   private building: Promise<ArtifactState> | null = null
+  /**
+   * 派生资产「脏」标记（写入后置位）。
+   *
+   * 为什么要它：写入成功后会 fire-and-forget 起一个后台任务重建索引+资产，但那个任务
+   * 被 `if (await workspace.ensureLoaded())` 包着——空库冷启动时该判断为 false，整段
+   * **静默跳过**（实测：日志里连 `memo_write artifact-rebuilt` 都没有）。于是同进程内
+   * 后续召回全跑在空图上，表现为 `Ω=0.010 collapsed`、`score === knn`（锚与拓扑加成皆 0），
+   * 直到进程重启才恢复。作者在 native.ts:372 记过同一个 0.010 签名（当时修的是顺序，
+   * 没堵「整段被跳过」这个口子）。
+   *
+   * 所以：写入即置脏，**读路径**在临界区内自愈（刷日记索引 + 强制重建），不再依赖那个
+   * 后台任务恰好在召回之前且恰好成功。
+   */
+  private artifactDirty = false
   /** 在飞 native AsyncTask 计数（SIGBUS 防护：>0 时 store 访问被护栏拒绝）。 */
   nativeBusy = 0
   /** 工作区串行闸（缺省恒等——独立脚本造的引擎保持修复前行为）。 */
@@ -387,7 +401,7 @@ export class MemoEngine {
   }
 
   /** reloadDiaryIndex 的无闸变体（临界区内用；本体现在不碰 native AsyncTask，纯内存）。 */
-  private async reloadDiaryIndexLocked(): Promise<void> {
+  async reloadDiaryIndexLocked(): Promise<void> {
     if (!this.mod) return
     const mod = this.mod
     const dim = this.options.dimension
@@ -410,6 +424,16 @@ export class MemoEngine {
     }
     // 索引换代 ⇒ 让下一次 ensureArtifact 重新比对，而不是拿旧 artifact 去跑。
     this.artifact = null
+  }
+
+  /** 写入后置脏：派生资产需要在下一次读之前重建。 */
+  markArtifactDirty(): void {
+    this.artifactDirty = true
+  }
+
+  /** 是否脏（读路径据此决定是否自愈）。 */
+  get isArtifactDirty(): boolean {
+    return this.artifactDirty
   }
 
   /** 已装载的 chunk id（与库中 chunks 对齐校验用）。 */
@@ -439,6 +463,8 @@ export class MemoEngine {
   /** 队列内的真实构建体。调用方必须已经持有引擎临界区（`runExclusive` 或 `ensureArtifact`）。 */
   async ensureArtifactLocked(force = false): Promise<ArtifactState> {
     if (!this.tagIndex) throw new Error('engine-not-loaded')
+    /* 资产脏时即便调用方没传 force 也强制重建——读路径自愈的兜底。 */
+    if (this.artifactDirty) force = true
     const ti = this.tagIndex
     const input = JSON.stringify({ modelSig: this.options.modelSig, effectiveConfig: this.kbm })
     const t0 = Date.now()
@@ -584,6 +610,7 @@ export class MemoEngine {
       assets,
     }
     this.artifact = state
+    this.artifactDirty = false
     return state
   }
 

@@ -865,6 +865,8 @@ async function writeDiaryCoreLocked(
   /* 异步重建资产（fire-and-forget，不阻塞本次返回）：走 workspace.background
    * 脱离本函数的 ALS 闸上下文——否则其内部 engine 自闸经 ALS 直通，闸释放后
    * 变成闸外裸跑，与下一个持闸操作交错（护栏炸 store-busy）。 */
+  /* 写入即置脏：无论后台重建是否跑到，下一次读都会自愈（见 native.ts artifactDirty）。 */
+  workspace.engine.markArtifactDirty()
   workspace.background(async () => {
     try {
       if (await workspace.ensureLoaded()) {
@@ -875,6 +877,12 @@ async function writeDiaryCoreLocked(
         await workspace.engine.ensureArtifact(true)
         logger.info(
           `memo_write artifact-rebuilt chunkIds=${workspace.engine.chunkIds.length}`,
+        )
+      } else {
+        /* 不再静默：空库冷启动时 ensureLoaded() 为 false，旧代码在这里什么都不做、
+         * 一行日志都不留，于是同进程内的召回全跑在空图上（Ω 0.010 collapsed）。 */
+        logger.warn(
+          'memo_write artifact-rebuild-skipped reason=not-loaded（已置脏，下一次召回会自愈重建）',
         )
       }
     } catch (e) {
